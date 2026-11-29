@@ -1,0 +1,144 @@
+"""Unit and integration tests for NAVSIM v2 adapter, S-curve/anchor proposals, and 3-param calibrator."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import List
+
+import numpy as np
+import torch
+
+from geoverify4d.adapters.navsim_agent import GeoVerify4DNavsimAgent
+from geoverify4d.config import GeoVerifyConfig
+from geoverify4d.models.forecaster_4d import GeoForecaster4D
+from geoverify4d.models.verifier import GeoEnergyVerifier4D
+from geoverify4d.planners.proposals import (
+    AnchorVocabularyProposalGenerator,
+    MultimodalSplineProposalGenerator,
+    build_kmeans_vocabulary,
+)
+from scripts.calibrate_navsim import calibrate_three_lambdas
+
+
+@dataclass
+class _MockCam:
+    image: np.ndarray
+    intrinsics: np.ndarray
+    sensor2ego_rotation: np.ndarray
+    sensor2ego_translation: np.ndarray
+
+
+@dataclass
+class _MockCameras:
+    cam_l0: _MockCam
+    cam_f0: _MockCam
+    cam_r0: _MockCam
+
+
+@dataclass
+class _MockEgoStatus:
+    ego_velocity: np.ndarray
+    ego_acceleration: np.ndarray
+    ego_yaw_rate: float
+    driving_command: np.ndarray
+
+
+@dataclass
+class _MockAgentInput:
+    cameras: List[_MockCameras]
+    ego_statuses: List[_MockEgoStatus]
+
+
+def _make_mock_agent_input(num_hist: int = 4) -> _MockAgentInput:
+    K = np.array([[240.0, 0.0, 160.0], [0.0, 240.0, 90.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    R = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]], dtype=np.float32)
+    t = np.array([1.6, 0.0, 1.5], dtype=np.float32)
+    img = np.zeros((180, 320, 3), dtype=np.uint8)
+    cam = _MockCam(img, K, R, t)
+    cams = [_MockCameras(cam, cam, cam) for _ in range(num_hist)]
+    egos = [
+        _MockEgoStatus(
+            ego_velocity=np.array([7.5, 0.0], dtype=np.float32),
+            ego_acceleration=np.array([0.1, 0.0], dtype=np.float32),
+            ego_yaw_rate=0.0,
+            driving_command=np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+        )
+        for _ in range(num_hist)
+    ]
+    return _MockAgentInput(cameras=cams, ego_statuses=egos)
+
+
+def test_multimodal_spline_and_anchor_proposals():
+    ego_kin = torch.zeros(2, 4, 5)
+    ego_kin[:, :, 0] = 8.0
+    gen = MultimodalSplineProposalGenerator(horizon=8, num_proposals=64)
+    props = gen.generate(ego_kin)
+    assert props.shape == (2, 64, 8, 3)
+    assert torch.isfinite(props).all()
+
+    # S-curve proposals (second half) should reach significant lateral offset with straightened final heading
+    scurves = props[0, 32:]
+    assert scurves[:, -1, 1].abs().max() > 3.0
+    assert scurves[:, -1, 2].abs().max() < 0.05
+
+    # Anchor vocabulary k-means clustering
+    fake_trajs = props.reshape(-1, 8, 3).numpy()
+    vocab = build_kmeans_vocabulary(fake_trajs, num_anchors=16)
+    assert vocab.shape == (16, 8, 3)
+    anchor_gen = AnchorVocabularyProposalGenerator(vocab)
+    anchored = anchor_gen.generate(ego_kin)
+    assert anchored.shape == (2, 16, 8, 3)
+
+
+def test_navsim_agent_end_to_end_and_horizon_adaptation(tmp_path):
+    # Create a 6-step checkpoint (e.g., pretrained on nuScenes) and load into 8-step NAVSIM v2 agent
+    cfg6 = GeoVerifyConfig.from_yaml("configs/default.yaml")
+    f6 = GeoForecaster4D(cfg6.bev, cfg6.model, visual_dim=128, horizon=6, num_cams=3)
+    v6 = GeoEnergyVerifier4D(cfg6.bev, cfg6.model, visual_dim=128, horizon=6)
+    ckpt_path = tmp_path / "h6_ckpt.pt"
+    torch.save({"forecaster": f6.state_dict(), "verifier": v6.state_dict()}, ckpt_path)
+
+    agent = GeoVerify4DNavsimAgent(
+        config_path="configs/navsim_v2.yaml",
+        checkpoint_path=str(ckpt_path),
+        device="cpu",
+        use_mock_encoders=True,
+    )
+    sc = agent.get_sensor_config()
+    assert sc.cam_f0 == [0, 1, 2, 3]
+    assert sc.cam_l0 == [0, 1, 2, 3]
+    assert sc.cam_r0 == [0, 1, 2, 3]
+    assert sc.lidar_pc is False
+
+    traj = agent.compute_trajectory(_make_mock_agent_input())
+    assert traj.poses.shape == (8, 3)
+    assert np.isfinite(traj.poses).all()
+
+    # External proposal provider plug-in (simulating DiffusionDrive / ActWorld-JEPA)
+    ext_props = np.zeros((12, 8, 3), dtype=np.float32)
+    ext_props[:, :, 0] = np.linspace(2.0, 20.0, 8)[None, :]
+    ext_scores = np.linspace(0.0, 1.0, 12, dtype=np.float32)
+    agent_plug = GeoVerify4DNavsimAgent(
+        config_path="configs/navsim_v2.yaml",
+        external_proposal_fn=lambda _inp: (ext_props, ext_scores),
+        device="cpu",
+        use_mock_encoders=True,
+    )
+    traj_plug = agent_plug.compute_trajectory(_make_mock_agent_input())
+    assert traj_plug.poses.shape == (8, 3)
+    assert np.isfinite(traj_plug.poses).all()
+
+
+def test_calibrate_three_lambdas():
+    torch.manual_seed(0)
+    N, M = 32, 16
+    base = torch.randn(N, M) * 0.2
+    e_obs = torch.rand(N, M)
+    e_road = torch.rand(N, M) * 0.5
+    d_sem = torch.randn(N, M) * 0.3
+    # True EPDMS rewards low obstacle/road energy and high semantic alignment
+    epdms = torch.sigmoid(base - 3.5 * e_obs - 1.5 * e_road + 0.8 * d_sem)
+
+    l_obs, l_road, l_sem = calibrate_three_lambdas(base, e_obs, e_road, d_sem, epdms, steps=200)
+    assert l_obs > l_road > 0.0
+    assert l_sem > 0.0

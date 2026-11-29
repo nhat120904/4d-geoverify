@@ -6,6 +6,7 @@
 # Datasets, caches, and run artifacts
 /data/
 /outputs/
+/colab_drive
 *.pt
 *.pth
 *.tgz

@@ -1,0 +1,55 @@
+bev:
+  x_min: -5.0
+  x_max: 35.0
+  y_min: -20.0
+  y_max: 20.0
+  resolution: 0.5
+  obs_z_min: 0.40
+  obs_z_max: 2.50
+  ground_z_min: -0.45
+  ground_z_max: 0.35
+  min_depth: 1.5
+  max_depth: 35.0
+  ego_length: 5.18
+  ego_width: 2.30
+  safety_margin: 0.35
+  front_cameras:
+    - CAM_L0
+    - CAM_F0
+    - CAM_R0
+
+encoder:
+  visual_backend: vjepa2
+  visual_model_id: facebook/vjepa2-vitl-fpc64-256
+  depth_model_id: depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf
+  visual_dim: 1024
+  patch_grid: [8, 8]
+  num_history_frames: 4
+  future_horizon: 8
+
+model:
+  d_model: 192
+  num_heads: 6
+  num_layers: 3
+  forecaster_mode: full_4d
+  verifier_mode: full_factorized
+  lambda_obs: 2.0
+  lambda_road: 1.0
+  lambda_sem: 0.5
+  sem_bound: 2.0
+  calibrate_weights: false
+
+train:
+  batch_size: 16
+  epochs: 25
+  lr: 0.0003
+  weight_decay: 0.0001
+  grad_clip: 1.0
+  num_workers: 0
+  seed: 42
+  w_4d_geo: 1.0
+  w_cf: 1.0
+  w_jepa: 0.5
+  w_base_imitation: 0.5
+  num_proposals: 64
+  num_negatives: 12

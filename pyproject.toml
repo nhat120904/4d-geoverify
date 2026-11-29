@@ -26,3 +26,6 @@ dependencies = [
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["geoverify4d*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

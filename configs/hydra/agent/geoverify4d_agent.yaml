@@ -1,0 +1,5 @@
+_target_: geoverify4d.adapters.navsim_agent.GeoVerify4DNavsimAgent
+config_path: configs/navsim_v2.yaml
+checkpoint_path: checkpoints/geoverify4d_h8.pt
+device: auto
+use_mock_encoders: false

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import Tuple
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -74,6 +76,107 @@ class KinematicLatticeProposalGenerator(BaseProposalProvider):
             steps.append(torch.stack([x, y, yaw], dim=-1))
 
         return torch.stack(steps, dim=2)  # (B, M, H, 3)
+
+
+class MultimodalSplineProposalGenerator(BaseProposalProvider):
+    """Generates constant-curvature arcs plus quintic S-curve lane-change/evasive maneuvers."""
+
+    def __init__(self, horizon: int = 8, dt: float = 0.5, num_proposals: int = 64) -> None:
+        self.horizon = horizon
+        self.dt = dt
+        self.num_proposals = num_proposals
+
+        n_arc = num_proposals // 2
+        n_scurve = num_proposals - n_arc
+        self.arc_gen = KinematicLatticeProposalGenerator(
+            horizon=horizon, dt=dt, num_proposals=max(8, n_arc)
+        )
+
+        # Quintic S-curve lattice: speed scales x lateral offsets (m)
+        n_v_s = 4
+        n_lat = max(2, (n_scurve + n_v_s - 1) // n_v_s)
+        self.scurve_speeds = torch.linspace(0.35, 1.25, n_v_s)
+        # Non-zero lateral shifts (skip 0.0 already covered by arcs)
+        half = n_lat // 2
+        left = torch.linspace(1.6, 4.6, max(1, half))
+        right = -torch.linspace(1.6, 4.6, max(1, n_lat - half))
+        self.scurve_lats = torch.cat([right.flip(0), left], dim=0)
+        self.n_scurve = n_scurve
+
+    def generate(self, ego_kin: torch.Tensor) -> torch.Tensor:
+        """Return (B, num_proposals, H, 3) combining turning arcs and S-curve lane changes."""
+        B = ego_kin.shape[0]
+        device = ego_kin.device
+        dtype = ego_kin.dtype
+
+        arcs = self.arc_gen.generate(ego_kin)[:, : self.num_proposals - self.n_scurve]
+
+        v_now = torch.norm(ego_kin[:, -1, :2], dim=-1).clamp(min=2.0, max=18.0)  # (B,)
+        sg, lg = torch.meshgrid(
+            self.scurve_speeds.to(device=device, dtype=dtype),
+            self.scurve_lats.to(device=device, dtype=dtype),
+            indexing="ij",
+        )
+        sg_flat = sg.reshape(1, -1)[:, : self.n_scurve]  # (1, M_s)
+        lg_flat = lg.reshape(1, -1)[:, : self.n_scurve]  # (1, M_s)
+        M_s = sg_flat.shape[1]
+
+        v_target = v_now.unsqueeze(1) * sg_flat  # (B, M_s)
+        u = torch.linspace(1.0 / self.horizon, 1.0, self.horizon, device=device, dtype=dtype).view(1, 1, self.horizon)
+        # Quintic polynomial s(u) = 10u^3 - 15u^4 + 6u^5 (zero lateral vel/acc at endpoints)
+        s_u = 10.0 * u.pow(3) - 15.0 * u.pow(4) + 6.0 * u.pow(5)
+        ds_du = 30.0 * u.pow(2) - 60.0 * u.pow(3) + 30.0 * u.pow(4)
+
+        total_T = self.horizon * self.dt
+        taus = torch.arange(1, self.horizon + 1, device=device, dtype=dtype).view(1, 1, self.horizon) * self.dt
+        v_avg = 0.5 * (v_now.view(B, 1, 1) + v_target.unsqueeze(-1))
+        xs = v_avg * taus  # (B, M_s, H)
+        ys = (lg_flat.unsqueeze(-1) * s_u).expand(B, M_s, self.horizon)  # (B, M_s, H)
+
+        dx_dt = v_avg.expand(B, M_s, self.horizon)
+        dy_dt = (lg_flat.unsqueeze(-1) * ds_du / max(total_T, 1e-3)).expand(B, M_s, self.horizon)
+        yaws = torch.atan2(dy_dt, dx_dt.clamp(min=0.5))
+
+        scurves = torch.stack([xs, ys, yaws], dim=-1)  # (B, M_s, H, 3)
+        combined = torch.cat([arcs, scurves], dim=1)
+        if combined.shape[1] > self.num_proposals:
+            combined = combined[:, : self.num_proposals]
+        elif combined.shape[1] < self.num_proposals:
+            pad = combined[:, -1:].expand(B, self.num_proposals - combined.shape[1], self.horizon, 3)
+            combined = torch.cat([combined, pad], dim=1)
+        return combined
+
+
+def build_kmeans_vocabulary(trajectories: np.ndarray, num_anchors: int = 128, seed: int = 42) -> np.ndarray:
+    """Cluster (N, H, 3) expert trajectories into (num_anchors, H, 3) k-means anchor modes."""
+    from scipy.cluster.vq import kmeans2
+
+    N, H, D = trajectories.shape
+    k = min(num_anchors, N)
+    flat = trajectories.reshape(N, H * D).astype(np.float32)
+    rng = np.random.default_rng(seed)
+    init_idx = rng.choice(N, size=k, replace=False)
+    centroids, _ = kmeans2(flat, flat[init_idx], minit="matrix", iter=30)
+    return centroids.reshape(k, H, D).astype(np.float32)
+
+
+class AnchorVocabularyProposalGenerator(BaseProposalProvider):
+    """Loads a pre-clustered k-means trajectory vocabulary (M, H, 3) as candidate proposals."""
+
+    def __init__(self, anchors: np.ndarray | torch.Tensor | str | Path) -> None:
+        if isinstance(anchors, (str, Path)):
+            p = Path(anchors)
+            arr = np.load(p) if p.suffix == ".npy" else torch.load(p, map_location="cpu", weights_only=True)
+            tensor = torch.as_tensor(arr, dtype=torch.float32)
+        else:
+            tensor = torch.as_tensor(anchors, dtype=torch.float32)
+        if tensor.ndim != 3 or tensor.shape[-1] != 3:
+            raise ValueError(f"Expected anchor shape (M, H, 3), got {tuple(tensor.shape)}")
+        self.anchors = tensor
+
+    def generate(self, ego_kin: torch.Tensor) -> torch.Tensor:
+        B = ego_kin.shape[0]
+        return self.anchors.to(device=ego_kin.device, dtype=ego_kin.dtype).unsqueeze(0).expand(B, -1, -1, -1).clone()
 
 
 class BaseImitationScorer(nn.Module):
