@@ -12,8 +12,14 @@ EXP_DIR="${NAVSIM_WORKSPACE}/exp"
 MAMBA_ROOT="${MAMBA_ROOT:-/content/micromamba}"
 MAMBA_BIN="${MAMBA_ROOT}/bin/micromamba"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ -d "/content/drive/MyDrive" ]; then
+  DEFAULT_PERSIST="/content/drive/MyDrive/4D-GeoVerify/navsim_archives"
+else
+  DEFAULT_PERSIST="${NAVSIM_WORKSPACE}/archives"
+fi
+PERSIST_ARCHIVES_DIR="${PERSIST_ARCHIVES_DIR:-${DEFAULT_PERSIST}}"
 
-mkdir -p "${NAVSIM_WORKSPACE}" "${DATASET_DIR}" "${EXP_DIR}" "${REPO_ROOT}/checkpoints"
+mkdir -p "${NAVSIM_WORKSPACE}" "${DATASET_DIR}" "${EXP_DIR}" "${REPO_ROOT}/checkpoints" "${PERSIST_ARCHIVES_DIR}"
 
 echo "=== [1/5] Installing micromamba & isolated Python 3.9 'navsim' env ==="
 if [ ! -x "${MAMBA_BIN}" ]; then
@@ -34,29 +40,45 @@ fi
 "${MAMBA_BIN}" run -n navsim pip install -q -r "${NAVSIM_DIR}/requirements.txt"
 "${MAMBA_BIN}" run -n navsim pip install -q -e "${NAVSIM_DIR}" huggingface_hub
 
-echo "=== [3/5] Downloading nuPlan Maps (~1.5 GB) ==="
+echo "=== [3/5] Downloading/Restoring nuPlan Maps (~1.5 GB) via ${PERSIST_ARCHIVES_DIR} ==="
+MAPS_ZIP="${PERSIST_ARCHIVES_DIR}/nuplan-maps-v1.1.zip"
+if [ ! -f "${MAPS_ZIP}" ]; then
+  wget -c -O "${MAPS_ZIP}" "https://motional-nuplan.s3-ap-northeast-1.amazonaws.com/public/nuplan-v1.1/nuplan-maps-v1.1.zip"
+fi
 if [ ! -d "${DATASET_DIR}/maps" ]; then
   mkdir -p "${DATASET_DIR}/_tmp_maps"
-  (
-    cd "${DATASET_DIR}/_tmp_maps"
-    bash "${NAVSIM_DIR}/download/download_maps.sh"
-    mv maps "${DATASET_DIR}/maps"
-  )
+  unzip -q "${MAPS_ZIP}" -d "${DATASET_DIR}/_tmp_maps"
+  mv "${DATASET_DIR}/_tmp_maps/nuplan-maps-v1.0" "${DATASET_DIR}/maps"
   rm -rf "${DATASET_DIR}/_tmp_maps"
 else
-  echo "[skip] Maps already exist at ${DATASET_DIR}/maps"
+  echo "[skip] Maps already extracted at ${DATASET_DIR}/maps"
 fi
 
-echo "=== [4/5] Downloading navhard_two_stage (~39 GB from OpenDriveLab/OpenScene) ==="
+echo "=== [4/5] Downloading/Restoring navhard_two_stage (~39 GB) via ${PERSIST_ARCHIVES_DIR} ==="
 NAVHARD_DIR="${DATASET_DIR}/navhard_two_stage"
+mkdir -p "${NAVHARD_DIR}"
+for fname in \
+  navsim_v2.2_navhard_two_stage_curr_sensors.tar.gz \
+  navsim_v2.2_navhard_two_stage_hist_sensors.tar.gz \
+  navsim_v2.2_navhard_two_stage_scene_pickles.tar.gz; do
+  ARCHIVE_P="${PERSIST_ARCHIVES_DIR}/${fname}"
+  if [ ! -f "${ARCHIVE_P}" ]; then
+    wget -c -O "${ARCHIVE_P}" "https://huggingface.co/datasets/OpenDriveLab/OpenScene/resolve/main/navsim-v2/${fname}"
+  else
+    echo "[drive-hit] Reusing persisted archive ${ARCHIVE_P}"
+  fi
+done
+
 if [ ! -d "${NAVHARD_DIR}/synthetic_scene_pickles" ] || [ ! -d "${NAVHARD_DIR}/sensor_blobs" ]; then
-  mkdir -p "${NAVHARD_DIR}"
-  (
-    cd "${NAVHARD_DIR}"
-    bash "${NAVSIM_DIR}/download/download_navhard_two_stage.sh"
-  )
+  for fname in \
+    navsim_v2.2_navhard_two_stage_curr_sensors.tar.gz \
+    navsim_v2.2_navhard_two_stage_hist_sensors.tar.gz \
+    navsim_v2.2_navhard_two_stage_scene_pickles.tar.gz; do
+    echo "Extracting ${fname} -> ${NAVHARD_DIR} ..."
+    tar -xzf "${PERSIST_ARCHIVES_DIR}/${fname}" -C "${NAVHARD_DIR}"
+  done
 else
-  echo "[skip] navhard_two_stage already exists at ${NAVHARD_DIR}"
+  echo "[skip] navhard_two_stage already extracted at ${NAVHARD_DIR}"
 fi
 
 # Ensure navsim_logs/test and sensor_blobs/test resolve cleanly if openscene test split isn't separately downloaded

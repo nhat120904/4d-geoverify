@@ -1,110 +1,95 @@
-# 4D-GeoVerify v2: Research Proposal & Engineering Blueprint
+# 4D-GeoVerify: Self-Supervised 4D Geometric Grounding for Action-Conditioned Latent World Models in End-to-End Autonomous Driving
 
-> **Working Title:** *4D-GeoVerify: Self-Supervised 4D Geometric Grounding for Action-Conditioned Latent World Models in End-to-End Autonomous Driving*
+## Abstract
+Pretrained video Joint-Embedding Predictive Architectures (such as **V-JEPA 2**) capture rich spatiotemporal motion and semantic priors from passive video, yet their latent space remains **2D and metrically uncalibrated**. When deployed for trajectory verification in end-to-end autonomous driving, pure 2D latent scorers struggle on tight 3D clearances and interactive out-of-distribution (`NAVHARD`, `nuScenes-C`) scenes. Conversely, scorers trained by regressing simulator-specific sub-metrics (e.g., NAVSIM's `NC, DAC, TTC, EP, Comfort`) overfit to privileged simulator signals and cannot generalize across datasets.
+
+**4D-GeoVerify** bridges frozen video foundation representations and physically grounded trajectory verification without 3D bounding-box labels or simulator supervision. Using only continuous multi-view driving video and ego-odometry, we lift frozen `V-JEPA 2` spatiotemporal tokens and online ground-calibrated monocular metric depth (`Depth Anything V2 Metric`) into a **height-stratified 4D BEV occupancy forecast**, and verify multimodal candidate trajectories via a **factorized physics + action-conditioned semantic energy function** trained with counterfactual hard negatives.
 
 ---
 
 ## 1. Problem Statement & Research Questions
 
-Pretrained video Latent World Models (such as **V-JEPA 2**) learn strong semantic and motion priors, yet their feature space remains **2D and metrically uncalibrated**. When applied to end-to-end autonomous driving trajectory verification, pure 2D latent scorers suffer from two failure modes: (1) blind spots on tight 3D metric clearances, and (2) severe degradation on interactive out-of-distribution (`NAVHARD`, `nuScenes-C`) scenes where agents move across the future horizon.
-
-On the other hand, naive simulator-supervised scorers (e.g., regressing NAVSIM's privileged `NC, DAC, TTC, EP, Comfort` sub-metrics) overfit to a single benchmark and cannot transfer to `nuScenes`, `Bench2Drive`, or `WOD-E2E` where candidate-level simulator sub-scores do not exist.
-
-This project answers three research questions:
-* **RQ1 (Self-Supervised 4D Grounding without 3D Labels):** Can we lift a frozen 2D video world model (`V-JEPA 2`) into calibrated 4D height-stratified occupancy forecasting using only continuous monocular metric depth and ego-odometry—without 3D bounding boxes or simulator labels?
-* **RQ2 (Benchmark-Agnostic Verification):** Can a factorized 4D physical clearance energy paired with counterfactual contrastive ranking (`PC-Latent`) replace simulator-privileged EPDMS regression while avoiding standstill collapse?
-* **RQ3 (Cross-Benchmark & OOD Generalization):** Does decoupling *4D geometric safety* from *action-conditioned latent semantics* improve zero-shot transfer from real driving videos (`nuScenes`) to interactive benchmarks (`NAVSIM v2 / navhard`, `nuScenes-C`, `Bench2Drive`)?
+* **RQ1 (Self-Supervised 4D Grounding without 3D Labels):** Can we upgrade the 2D latent representations of a frozen video world model (`V-JEPA 2`) into calibrated 4D height-stratified occupancy forecasting using only continuous monocular metric depth and ego-motion?
+* **RQ2 (Benchmark-Agnostic Trajectory Verification):** Can a factorized 4D physical clearance energy coupled with counterfactual contrastive ranking replace simulator-privileged EPDMS regression while avoiding standstill collapse?
+* **RQ3 (Cross-Domain & OOD Generalization):** Does decoupling *4D metric geometric safety* from *action-conditioned latent semantics* improve zero-shot transfer across benchmarks (`nuScenes` $\to$ `NAVSIM v2 / navhard`) and robustness under weather/sensor corruptions (`nuScenes-C`)?
 
 ---
 
-## 2. 2025–2026 SOTA Positioning & Novelty Niche
+## 2. Related Work & Positioning (2025–2026)
 
-| Method (2025–2026) | Core Approach | Gap Left Open (Our Contribution) |
+| Method | Core Mechanism | Positioning of 4D-GeoVerify |
 | --- | --- | --- |
-| **Drive-JEPA** (01/2026), **WA-JEPA** (08/2026) | Driving-pretrained V-JEPA + flow matching / trajectory distillation (`~91.7` EPDMS on NAVSIM v2). | Purely 2D latent space; relies on heavy driving pretraining & target planning supervision. |
-| **ActWorld-JEPA** (2026) | Plan-Conditioned JEPA (`PC-JEPA`) + Relational Residual Reranker (`R^3`), evaluated on NAVSIM & nuScenes. | Reranker `R^3` still relies on planning/simulator supervision and lacks explicit 4D metric clearance constraints. |
-| **WoTE** (2025) | Lightweight BEV world model + reward model for online trajectory evaluation on NAVSIM & Bench2Drive. | Trains BEV world & reward models from scratch using 3D/BEV labels; does not leverage video foundation priors. |
-| **JEPA4R** (11/2026), **Depth-Reg JEPA** (07/2026) | Injects depth / 4D point clouds into JEPA world models. | Focuses on robotic manipulation / outdoor odometry, not multimodal candidate trajectory verification in dynamic traffic. |
-| **4D-GeoVerify v2 (Ours)** | **Frozen `V-JEPA 2` + `Depth Anything V2 Metric` → Self-supervised 4D height-stratified BEV forecaster + Factorized counterfactual energy verifier (~4.3M trainable params).** | **Zero 3D box labels, zero simulator privileged labels during pretraining; plug-and-play reranker with explicit TTC-weighted 4D clearance & zero-shot transfer.** |
+| **Drive-JEPA / WA-JEPA** (2026) | Driving-pretrained V-JEPA + trajectory distillation / latent flow matching. | Operates in 2D latent space; requires heavy driving pretraining and planning supervision. |
+| **ActWorld-JEPA** (2026) | Plan-Conditioned JEPA (`PC-JEPA`) + Relational Residual Reranker (`R^3`). | `R^3` remains supervised by target planning/simulator signals without explicit 4D metric clearance. |
+| **WoTE** (2025) | Lightweight BEV world model + learned reward model for online trajectory evaluation. | Trains BEV world & reward models from scratch with 3D/BEV labels; does not leverage pretrained video world models. |
+| **JEPA4R / Depth-Reg JEPA** (2026) | Incorporates depth/point clouds into robotic JEPA world models. | Targets robotic manipulation / outdoor odometry rather than multimodal traffic trajectory verification. |
+| **4D-GeoVerify (Ours)** | **Frozen `V-JEPA 2` + `Metric Depth` $\to$ Self-Supervised 4D Height-Stratified BEV Forecaster + Factorized Counterfactual Verifier (`~4.3M` trainable params).** | **Zero 3D box labels and zero simulator labels during pretraining; explicit TTC-weighted 4D clearance; plug-and-play across planners & benchmarks.** |
 
 ---
 
-## 3. Architectural Evolution: 5 Critical Fixes (v1 → v2) + 2 Empirical Fixes
+## 3. Methodology
 
-During literature review, data inspection, and prototyping on local MPS & Google Colab CUDA, we identified and fixed 7 concrete failure modes:
+### 3.1 Frozen Multi-View Perception & Ground-Plane Scale Calibration
+Given $N_{\text{cam}} = 3$ front-facing cameras (`~180°` field of view: `CAM_FRONT_LEFT, CAM_FRONT, CAM_FRONT_RIGHT` on nuScenes; `CAM_L0, CAM_F0, CAM_R0` on NAVSIM) over $T_{\text{hist}} = 4$ history frames at $2\text{ Hz}$:
+1. **Frozen Spatiotemporal Tokens:** `facebook/vjepa2-vitl-fpc64-256` extracts spatiotemporal patch tokens $z_t \in \mathbb{R}^{N_{\text{cam}} \times T_{\text{tok}} \times 8 \times 8 \times 1024}$ offline.
+2. **Online Camera-Height Scale Calibration:** `depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf` predicts monocular metric depth $D_t$. On the center front camera, rays in the lower-center road trapezoid ($v \in [0.70H, 0.90H], u \in [0.30W, 0.70W]$) with downward ego direction $r_{\text{ego}, z} < -0.06$ intersect the $z=0$ ground plane at $d_{\text{geom}} = -t_z / r_{\text{ego}, z}$. The robust median ratio $\alpha = \text{clip}(\text{median}(d_{\text{geom}} / D_{\text{raw}}), 0.65, 1.35)$ calibrates all 3 cameras consistently without skew from close side obstacles.
+3. **Height-Stratified 2-Channel BEV Lifting:** Calibrated 3D points within $d \in [1.5, 35.0]\text{ m}$ are splatted into an ego-centric $80 \times 80$ grid ($x \in [-5, 35]\text{ m}, y \in [-20, 20]\text{ m}$, resolution $0.5\text{ m}$):
+   * **Channel 0 (Obstacle):** $z \in [0.40, 2.50]\text{ m}$ (vehicles, pedestrians, curbs/barriers), $1 - \exp(-c_0 / 4.5)$.
+   * **Channel 1 (Ground):** $z \in [-0.45, 0.35]\text{ m}$ (drivable asphalt surface), $1 - \exp(-c_1 / 2.5)$.
+4. **Radial Occlusion Visibility Mask:** Every BEV cell is projected into future cameras at $t + \tau$ (`180` azimuth bins with 1-bin neighborhood dilation) to mask out regions behind foreground obstacles or outside camera FOV so occluded space is never falsely supervised as empty.
 
-### A. 5 Architectural Fixes (v1 → v2)
-1. **Frozen Encoders Only (`V-JEPA 2` + `Depth Anything V2 Metric`):** V-JEPA 2 is passive (and V-JEPA 2-AC is trained for fixed-camera DROID robot arms, not moving vehicles). Only the visual and metric depth backbones are frozen and cached offline (`geoverify4d/encoders/backbones.py`); lightweight 4D BEV dynamics (`GeoForecaster4D`) and action-conditioned residual (`GeoEnergyVerifier4D`) are trained (~`3.8–4.3M` params).
-2. **Continuous Multi-Frame Self-Supervision (`nuScenes` instead of `navtrain`):** Standard NAVSIM `navtrain` strips future camera files (`num_future_frames` only keeps vector states/trajectories). We therefore self-supervise 4D geometry on continuous 2Hz camera sequences (`nuScenes v1.0-trainval`), then transfer zero-shot / 3-param calibrated to `NAVSIM v2`.
-3. **3-Front-Camera Lifting + Center-Rig Ground-Plane Calibration + Radial Occlusion Culling (`geoverify4d/geometry/lifting.py`):**
-   * Uses all 3 front cameras (`~180°` FOV) to avoid blind spots on unprotected turns/cut-ins.
-   * Calibrates Depth Anything V2 Metric scale online via road-plane height geometry (`d_geom = -t_z / r_ego_z`) using the **center camera** shared across the rig (`mean scale ≈ 0.755` on nuScenes, preventing side-car skew on left/right cameras).
-   * Height-stratified 2-channel BEV (`80×80`, `[-5, 35] × [-20, 20] m`, `0.5 m` res): **Obstacle** (`z ∈ [0.40, 2.50] m`) and **Ground** (`z ∈ [-0.45, 0.35] m`), separating road asphalt from obstacles.
-   * Radial occlusion culling (`180` azimuth bins + neighbor dilation) prevents occluded cells behind cars from being penalized as empty.
-4. **Action-Agnostic 4D BEV + Footprint Sweeping (Curing Action Collapse):** Feeding candidate `a^{(m)}` into `t=0`-frame BEV prediction causes action collapse because GT future observations only follow `a^{expert}`. We separate:
-   * `GeoForecaster4D`: action-agnostic ego-`t=0` 4D occupancy forecast $\hat{O}_{1:H}$.
-   * `GeoEnergyVerifier4D`: sweeps the candidate ego bounding box across $\hat{O}_{1:H}$ via differentiable `F.grid_sample` (`ego_footprint_sample_points`).
-5. **Counterfactual Hard Negatives Preventing Standstill Collapse (`geoverify4d/data/counterfactuals.py`):** Balances 4 negative families: (i) dynamic collision-seeking, (ii) off-road lateral shifts, (iii) **standstill traps** (`0.0–0.25×` speed collapse), and (iv) **violating base-planner proposals** (aligning train/test distributions).
+### 3.2 Module A: Self-Supervised 4D BEV Forecaster (`GeoForecaster4D`)
+To avoid action collapse (where future observations in real logs only follow $a^{\text{expert}}$), **4D occupancy forecasting is formulated in the action-agnostic $t=0$ ego frame**:
+* A lightweight residual BEV stem encodes $[O_0, G_0, V_0] \in \mathbb{R}^{3 \times 80 \times 80}$ into $20 \times 20$ spatial queries conditioned on ego kinematics.
+* Two multi-head cross-attention layers fuse BEV queries with multi-view `V-JEPA 2` tokens (augmented with camera, temporal, and 2D patch positional embeddings).
+* A learned horizon-indexed ConvGRU decoder rolls out future 4D occupancy probabilities $\hat{O}_{1:H} \in [0, 1]^{H \times 2 \times 80 \times 80}$ over horizon $H \in \{6, 8\}$ (`3.0s–4.0s @ 2Hz`).
+* **Self-Supervised Loss ($\mathcal{L}_{\text{4D-geo}}$):** Visibility-masked, radially weighted Focal BCE (`pos_weight = 2.0` for obstacle, `1.5` for ground) + Soft Dice + an unobserved-region background prior ($0.08 \cdot \text{BCE}(l_{\text{obs}}, 0)$ where $V=0$) with sparse decoder bias initialization (`-2.0` obstacle, `-1.0` ground). Future depth maps $D_{t+\tau}$ from continuous video logs are transformed to the $t=0$ ego frame via odometry $T_{t+\tau \to t}$.
 
-### B. 2 Empirical Calibration Fixes (Discovered via Colab Output Analysis)
-6. **Sparse BEV Prior & Unobserved Background Regularization (`geoverify4d/models/forecaster_4d.py`):** Initial Colab runs showed uniform red background haze (`~0.4–0.5` probability behind ego `x < 0` and outside FOV) due to `pos_weight = 5.0` and zero supervision where `vis == 0`. Fixed via:
-   * Decoder final bias init: `-2.0` (obstacle) / `-1.0` (ground),
-   * Reduced `pos_weight = 2.0`,
-   * Unobserved-region background prior `0.08 * BCE(logits_obs, 0)` where `vis == 0`.
-7. **Excess-Risk Thresholding in `E_obs` (`geoverify4d/models/verifier.py`):** Replaced raw `logsumexp(s_obs)` with zero-floor excess risk `F.relu(s_obs - 0.35) / 0.65`, eliminating premature braking on clear roads and dropping `nuScenes-mini` val collision from `11.29%` (`1.61%` on standalone val run).
+### 3.3 Module B: Factorized Physics + Counterfactual Verifier (`GeoEnergyVerifier4D`)
+Given $M$ multimodal candidate trajectories $a^{(m)} \in \mathbb{R}^{H \times 3}$ (from `Latent TransFuser`, `DiffusionDrive`, `VAD`, or local quintic S-curve + speed corridors) with base planner scores $S_{\text{base}}(m)$:
 
----
+$$S(m) = S_{\text{base}}(m) - \lambda_{\text{obs}} E_{\text{obs}}\big(a^{(m)}, \hat{O}\big) - \lambda_{\text{road}} E_{\text{road}}\big(a^{(m)}, \hat{O}\big) + \lambda_{\text{sem}} \Delta S_{\text{sem}}\big(z_t, a^{(m)}\big)$$
 
-## 4. Mathematical Formulation & Code Mapping
-
-* **Module A — 4D Height-Stratified BEV Forecaster (`GeoForecaster4D`, `geoverify4d/models/forecaster_4d.py`):**
-  * Inputs: Frozen visual tokens $z_{t-H_{\text{past}}:t} \in \mathbb{R}^{N_{\text{cam}} \times T_{\text{tok}} \times 8 \times 8 \times D}$, lifted $t=0$ BEV + visibility $[O_0, G_0, V_0] \in \mathbb{R}^{3 \times 80 \times 80}$, ego kinematics.
-  * Outputs: $\hat{O}_{1:H} \in [0, 1]^{H \times 2 \times 80 \times 80}$ (Channel 0: Obstacle, Channel 1: Ground).
-  * Loss (`compute_4d_geo_loss`): Visibility-masked, radially weighted Focal BCE + Soft Dice + unobserved background prior.
-
-* **Module B — Factorized Physics + Semantic Verifier (`GeoEnergyVerifier4D`, `geoverify4d/models/verifier.py`):**
-  $$S(m) = S_{\text{base}}(m) - \lambda_{\text{obs}} E_{\text{obs}}(a^{(m)}, \hat{O}) - \lambda_{\text{road}} E_{\text{road}}(a^{(m)}, \hat{O}) + \lambda_{\text{sem}} \Delta S_{\text{sem}}(z_t, a^{(m)})$$
-  * $E_{\text{obs}}$: TTC-weighted (`w_ttc = 1 / (tau + 0.5)`) combination of max + mean excess obstacle occupancy (`> 0.35`) over 15 ego-footprint sample points.
-  * $E_{\text{road}}$: Ground-support deficit (`relu(0.35 - s_gnd)`) inside the camera-visible forward zone (`x ∈ [3, 30] m`).
-  * $\Delta S_{\text{sem}} = \text{sem\_bound} \cdot \tanh(\cdot)$: Action-conditioned cross-attention (`PC-Latent`) trained via Counterfactual Margin Ranking + InfoNCE + JEPA cosine future latent consistency (`L_jepa`), requiring zero simulator labels.
+1. **Explicit 4D Clearance Energy ($E_{\text{obs}}, E_{\text{road}}$):**
+   * Differentiable footprint sampling (`15` points covering ego length/width + `0.35 m` safety margin) via `F.grid_sample` over $\hat{O}_{1:H}$.
+   * **Excess-Risk Obstacle Energy:** $\tilde{o} = \text{ReLU}(s_{\text{obs}} - 0.35) / 0.65$, ensuring background probabilities $\le 0.35$ yield strictly zero penalty, aggregated as $0.7 \max + 0.3 \text{mean}$ with TTC weights $w_{\text{ttc}}(\tau) = (\tau + 0.5)^{-1}$.
+   * **Forward-Zone Off-Road Energy:** Evaluates ground-support deficit $\text{ReLU}(0.35 - s_{\text{gnd}})$ inside the camera-visible forward zone $x \in [3, 30]\text{ m}$.
+2. **Action-Conditioned Latent Residual (`PC-Latent`):**
+   * Encodes step-wise trajectory kinematics + high-level command and cross-attends to frozen `V-JEPA 2` tokens, producing a bounded semantic residual $\Delta S_{\text{sem}} = \text{sem\_bound} \cdot \tanh(\cdot)$ (`±2.0`) and a predicted future latent summary $\hat{z}_{\text{fut}}$.
+3. **Counterfactual Self-Supervised Training:**
+   * **4 Hard-Negative Families ($\mathcal{L}_{\text{cf}}$):** (i) dynamic collision-seeking perturbations toward future occupied cells, (ii) off-road lateral shifts, (iii) **standstill traps** (`0.0–0.25×` velocity scaling to prevent braking collapse), and (iv) high-violation base proposals. Trained with severity-weighted Margin Ranking + InfoNCE.
+   * **JEPA Future Latent Consistency ($\mathcal{L}_{\text{jepa}}$):** Cosine alignment between $\hat{z}_{\text{fut}}(a^{\text{expert}})$ and pooled frozen future `V-JEPA 2` tokens.
+4. **Universal Zero-Shot vs. Optional 3-Param Calibrated Mode:** Default weights $(\lambda_{\text{obs}}, \lambda_{\text{road}}, \lambda_{\text{sem}}) = (2.0, 1.0, 0.5)$ transfer zero-shot across benchmarks; an optional 3-scalar pairwise calibration (`scripts/calibrate_navsim.py`) adapts only the 3 scalar weights without touching learned representations.
 
 ---
 
-## 5. Multi-Stage Training & Evaluation Roadmap (Why `nuScenes-mini` Is Only Stage 0)
+## 4. Experimental Protocol & Scaling Roadmap
 
-> **Important Scientific Note:** Training on `nuScenes-mini` (only **8 train scenes / 252 windows**, `horizon=6`) and evaluating directly on `navhard_two_stage` is **not scientifically meaningful** — 8 scenes cannot teach diverse traffic interaction dynamics, and `nuScenes-mini` val scenes are too easy (`Base Only = 0.00%` collision) to differentiate safety verifiers. `nuScenes-mini` is strictly **Stage 0 (engineering & pipeline verification)**.
-
-| Stage | Dataset & Scale | Purpose & Scientific Role | Target Metrics |
+| Stage | Dataset & Scope | Role in Paper | Key Metrics |
 | --- | --- | --- | --- |
-| **Stage 0 (Done)** | Synthetic Dynamic Traffic (`240/80`) + `nuScenes-mini` (`10 scenes / 314 windows`) | Verify code, gradients, calibration, BEV cleanliness, and latency (`2.74 ms/frame` on CUDA). | Unit tests (`8/8`), `4D_Obs_IoU`, no standstill collapse. |
-| **Stage 1 (Core Self-Supervised Pretrain + Open-Loop / OOD)** | **Full `nuScenes v1.0-trainval`** (`700 train` / `150 val` scenes $\approx 21\text{k}$ continuous windows @ `horizon=8`, 4.0s) + **`nuScenes-C`** (rain/night/fog OOD) | Main self-supervised 4D pretraining; plug-in reranking atop frozen `VAD` / `MomAD` / `DiffusionDrive`. | `L2@1-3s`, `Collision@1-3s` (SAT OBB), `Progress`, OOD delta. |
-| **Stage 2 (Main Pseudo-Closed-Loop Benchmark)** | **`NAVSIM v2` (`navtest` + `navhard_two_stage` ~40 GB)** | Evaluate **Zero-Shot Transfer** from Stage-1 full-nuScenes checkpoint + **3-Param Calibrated Mode** (`scripts/calibrate_navsim.py`) atop `DiffusionDrive` / `TransFuser` / `ActWorld-JEPA` proposals (`geoverify4d/adapters/navsim_agent.py`). | `EPDMS`, `NC`, `DAC`, `TTC`, `EP`, `Comf` (focus on Stage-2 reactive `NAVHARD`). |
-| **Stage 3 (True Closed-Loop Final Validation)** | **`Bench2Drive` (CARLA v2, 220 routes)** | Plug-in reranking inference on frozen `VAD` / `DriveTransformer` across 5 driving skills (*Overtaking*, *Emergency Brake*, *Merging*, *Give Way*, *Traffic Sign*). | `Driving Score (DS)`, `Success Rate (SR)`, `Efficiency`. |
+| **Stage 0 (Smoke Test)** | Synthetic Dynamic Traffic (`240/80`) + `nuScenes-mini` (`10 scenes / 314 windows`) | Verify pipeline, dynamic vs. static separation, BEV calibration, and latency (`2.74 ms/frame` on CUDA). | Unit tests (`12/12`), `4D_Obs_IoU`, SAT `Coll_any`. |
+| **Stage 1 (Main Pretrain & Open-Loop / OOD)** | **Full `nuScenes v1.0-trainval`** (`700 train / 150 val` scenes @ `horizon=8`, partial-blob streaming supported) + **`nuScenes-C`** (`rain, snow, fog, dark, motion_blur`) | Primary self-supervised 4D pretraining (`~4.3M` trainable params); evaluate OOD robustness & ground calibration impact. | `L2@1-3s`, `Collision@1-3s` (SAT OBB), `Progress`, OOD delta. |
+| **Stage 2 (Pseudo-Closed-Loop Transfer)** | **`NAVSIM v2`** (`navhard_two_stage` & `navtest`) | Zero-shot transfer (and 3-param calibrated check) plugged onto camera-only **`Latent TransFuser (LTF)`** / `DiffusionDrive` via 3-phase submission bridge. | `EPDMS`, `NC`, `DAC`, `TTC`, `EP`, `HC`, `EC` (focus on Stage-2 reactive). |
+| **Stage 3 (True Closed-Loop)** | **`Bench2Drive`** (`CARLA v2`, 220 routes) | Final plug-in inference on frozen `VAD` / `DriveTransformer` across 5 skills. | `Driving Score (DS)`, `Success Rate (SR)`, `Efficiency`. |
 
-### Mandatory Paper Ablation Table
-1. **Base Planner Only** (no verifier)
+### Required Ablation Matrix
+1. **Base Planner Only** (`LTF` / `DiffusionDrive` / `VAD`)
 2. **+ V-JEPA 2D Semantic Only** (`vjepa_only / semantic_2d_only`)
-3. **+ Static 3D Lifting (`t=0` only)** (`static_3d / physics_only`) — proves static depth fails on dynamic agents
-4. **+ 4D-GeoVerify v2 (Zero-Shot)** (`full_4d / full_factorized`, trained only on `nuScenes trainval`, zero NAVSIM labels)
-5. **+ 4D-GeoVerify v2 (3-Param Calibrated)** (optional 3 positive scalar weights `lambda_obs, lambda_road, lambda_sem` on NAVSIM) vs. **EPDMS-Supervised Regressor** (demonstrating superior cross-domain transfer to `nuScenes-C` / `Bench2Drive`).
+3. **+ Static 3D Lifting (`t=0` only)** (`static_3d / physics_only`)
+4. **+ 4D-GeoVerify (No Ground Calibration)** (on `nuScenes-C` OOD weather/night)
+5. **+ 4D-GeoVerify (Full, Zero-Shot)** (`full_4d / full_factorized`)
+6. **Overhead Analysis:** Trainable parameters (`4.32M`), inference latency (`2.74 ms/frame` on CUDA), and offline cache size.
 
 ---
 
-## 6. Verified Baseline Results Logged So Far (Stage 0)
+## 5. Repository Map
 
-* **Test Suite (`pytest -v tests/`):** **8/8 PASSED** (`test_pipeline.py` + `test_navsim_adapter.py`).
-* **Synthetic Dynamic-Traffic Ablation (`15 epochs`, post-fix `mps`):**
-  * `Base Only`: `L2=2.992 m`, `Coll_any=77.50%`, `Progress=1.117`, `4D_Obs_IoU=0.120`
-  * `+ Static 3D (t=0)`: `L2=3.585 m`, `Coll_any=81.25%`, `Progress=1.017`, `4D_Obs_IoU=0.120`
-  * **`4D-GeoVerify v2 (Full)`**: `L2=2.777 m`, **`Coll_any=66.25%`**, `Progress=1.150`, **`4D_Obs_IoU=0.310`** (`2.6×` Static 3D)
-* **Full `nuScenes-mini` (`314 windows`, `25 epochs`, post-fix `mps` vs Colab pre-fix):**
-  * `4D_Obs_IoU` improved `0.210 → 0.264`; `Coll_any` dropped `11.29% → 8.06%` (`1.61%` on standalone val run); `Progress=1.164`; latency **`2.74 ms/frame`** on Colab CUDA (`4.32M` trainable params).
-
----
-
-## 7. Workspace & Two-Way Colab Sync Architecture
-
-* **Code (`GitHub`):** `nhat120904/4d-geoverify` (`main` branch).
-* **Two-Way Google Drive Sync (`Colab ↔ Mac`):**
-  * Local folder: `/Users/nhatcuong/Google Drive/My Drive/4D-GeoVerify/` (symlinked at `colab_drive/`).
-  * Open `My Drive/4D-GeoVerify/wm_ad.ipynb` in Google Colab: Cell 1 pulls latest code from GitHub and symlinks `outputs/`, `checkpoints/`, and `data/cache/` directly to Drive so all artifacts and notebook outputs sync to the Mac automatically.
+* Geometry & Lifting: `geoverify4d/geometry/lifting.py`
+* Frozen Backbones: `geoverify4d/encoders/backbones.py`
+* Datasets & Counterfactuals: `geoverify4d/data/{nuscenes_dataset.py, synthetic.py, counterfactuals.py}`
+* Models: `geoverify4d/models/{forecaster_4d.py, verifier.py}`
+* Proposals & Base Scorer: `geoverify4d/planners/proposals.py`
+* Evaluation & OOD Corruptions: `geoverify4d/eval/{metrics.py, corruptions.py}`
+* NAVSIM v2 Adapter & 3-Phase Runner: `geoverify4d/adapters/navsim_agent.py`, `scripts/{setup_navsim_colab.sh, navsim_dump_inputs_and_ltf.py, rerank_navhard_with_geoverify4d.py, score_navhard_submissions.py, calibrate_navsim.py}`
+* Training & OOD Scripts: `scripts/{extract_cache.py, train.py, run_ablations.py, eval_nuscenes_c.py}`
+* Colab Pro L4 Master Notebook: `wm_ad_pro.ipynb`
