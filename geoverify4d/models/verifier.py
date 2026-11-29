@@ -128,20 +128,21 @@ class GeoEnergyVerifier4D(nn.Module):
         s_obs = s_obs.squeeze(1).view(B, H, M, P).permute(0, 2, 1, 3)  # (B, M, H, P)
         s_gnd = s_gnd.squeeze(1).view(B, H, M, P).permute(0, 2, 1, 3)
 
-        # Smooth max over ego footprint points (beta = 10)
-        beta = 10.0
-        step_obs = (1.0 / beta) * torch.logsumexp(beta * s_obs, dim=-1) - math_log_p(P, beta, s_obs)
+        # Excess-risk thresholding: background probabilities <= 0.35 yield strictly zero obstacle penalty
+        excess_obs = F.relu(s_obs - 0.35) / 0.65
+        step_obs = 0.7 * excess_obs.amax(dim=-1) + 0.3 * excess_obs.mean(dim=-1)
 
         # TTC temporal weighting: nearer collisions carry stronger penalty
         taus = torch.arange(1, H + 1, device=trajectories.device, dtype=trajectories.dtype) * self.dt
         w_ttc = (1.0 / (taus + 0.5)).view(1, 1, H)
         e_obs = (step_obs * w_ttc).sum(dim=-1)
 
-        # Off-road penalty: only penalize points that lie inside BEV bounds where ground is absent
-        ib = in_bounds.to(trajectories.dtype)
-        # Gracefully scale road penalty by whether ground map has meaningful support in this scene
+        # Off-road penalty: evaluate inside camera-visible forward zone [3m, 30m] (skip under-hood blind spot)
+        road_mask = (
+            in_bounds & (pts[..., 0] >= 3.0) & (pts[..., 0] <= 30.0)
+        ).to(trajectories.dtype)
         scene_gnd_support = (bev_probs[:, :, 1].mean(dim=(-1, -2, -3)) > 0.05).to(trajectories.dtype).view(B, 1)
-        road_deficit = F.relu(0.45 - s_gnd) * ib
+        road_deficit = F.relu(0.35 - s_gnd) * road_mask
         e_road = (road_deficit.mean(dim=-1) * w_ttc).sum(dim=-1) * scene_gnd_support
         return e_obs, e_road
 

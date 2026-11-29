@@ -133,6 +133,9 @@ class GeoForecaster4D(nn.Module):
             nn.GELU(),
             nn.Conv2d(self.d_model // 4, 2, kernel_size=1),
         )
+        # Initialize sparse BEV priors (obstacle ~0.12, ground ~0.27) to avoid uniform red haze
+        nn.init.constant_(self.decoder[-1].bias[0], -2.0)
+        nn.init.constant_(self.decoder[-1].bias[1], -1.0)
 
     def encode_visual_tokens(self, vis_tokens: torch.Tensor) -> torch.Tensor:
         """Project (B, N_cam, T_tok, Hp, Wp, D_vis) -> (B, N_tokens, d_model)."""
@@ -270,12 +273,18 @@ def compute_4d_geo_loss(
     obs_tgt = (bev_future[:, :, 0] >= 0.35).to(dtype)
     gnd_tgt = (bev_future[:, :, 1] >= 0.35).to(dtype)
 
-    loss_obs_bce = _focal_bce_with_logits(logits[:, :, 0], obs_tgt, w, pos_weight=5.0)
+    loss_obs_bce = _focal_bce_with_logits(logits[:, :, 0], obs_tgt, w, pos_weight=2.0)
     loss_obs_dice = _soft_dice_loss(probs[:, :, 0], obs_tgt, vis)
     loss_gnd_bce = _focal_bce_with_logits(logits[:, :, 1], gnd_tgt, w, pos_weight=1.5)
     loss_gnd_dice = _soft_dice_loss(probs[:, :, 1], gnd_tgt, vis)
 
-    total = loss_obs_bce + 0.75 * loss_obs_dice + 0.6 * loss_gnd_bce + 0.4 * loss_gnd_dice
+    # Light background prior in unobserved/out-of-FOV cells so logits stay anchored near 0
+    unobs = 1.0 - vis
+    loss_bg_prior = (
+        F.binary_cross_entropy_with_logits(logits[:, :, 0], torch.zeros_like(obs_tgt), reduction="none") * unobs
+    ).sum() / unobs.sum().clamp(min=1.0)
+
+    total = loss_obs_bce + 0.75 * loss_obs_dice + 0.6 * loss_gnd_bce + 0.4 * loss_gnd_dice + 0.08 * loss_bg_prior
     stats = {
         "loss_4d_total": float(total.detach().item()),
         "loss_obs": float((loss_obs_bce + 0.75 * loss_obs_dice).detach().item()),
