@@ -1,0 +1,23 @@
+# Virtual environments
+/.venv/
+/venv/
+/env/
+
+# Datasets, caches, and run artifacts
+/data/
+/outputs/
+*.pt
+*.pth
+*.tgz
+*.tar.gz
+
+# Python / Jupyter / IDE caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+.ipynb_checkpoints/
+.DS_Store

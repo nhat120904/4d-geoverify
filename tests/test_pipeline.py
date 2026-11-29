@@ -1,0 +1,200 @@
+"""Unit and integration tests for 4D-GeoVerify v2."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import torch
+
+from geoverify4d.config import BEVConfig, GeoVerifyConfig
+from geoverify4d.data.counterfactuals import generate_counterfactual_negatives
+from geoverify4d.data.synthetic import SyntheticDynamicTrafficDataset
+from geoverify4d.geometry.lifting import (
+    calibrate_depth_from_ground_plane,
+    check_obb_collision_sat,
+    compute_multiview_visibility_mask,
+    lift_multiview_depth_to_ego_points,
+    splat_points_to_height_stratified_bev,
+)
+from geoverify4d.models.forecaster_4d import GeoForecaster4D, compute_4d_geo_loss
+from geoverify4d.models.verifier import GeoEnergyVerifier4D, compute_verifier_loss
+from geoverify4d.planners.proposals import (
+    BaseImitationScorer,
+    KinematicLatticeProposalGenerator,
+)
+
+
+def _pinhole_camera(width: int = 320, height: int = 180, fx: float = 240.0, cam_z: float = 1.5):
+    K = np.array(
+        [[fx, 0.0, width * 0.5], [0.0, fx, height * 0.5], [0.0, 0.0, 1.0]],
+        dtype=np.float32,
+    )
+    # Camera frame: +x right, +y down, +z forward -> Ego frame: +x forward, +y left, +z up
+    T_cam_to_ego = np.array(
+        [
+            [0.0, 0.0, 1.0, 1.6],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0, cam_z],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float32,
+    )
+    return K, T_cam_to_ego, (height, width)
+
+
+def test_ground_plane_depth_scale_calibration():
+    K, T_c2e, (H, W) = _pinhole_camera()
+    # Synthesize exact ground depth map at z_ego = 0 for lower pixels, perturbed by 1.35x drift
+    uu, vv = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
+    rays_cam = np.stack(
+        [(uu - K[0, 2]) / K[0, 0], (vv - K[1, 2]) / K[1, 1], np.ones_like(uu)],
+        axis=-1,
+    )
+    rays_ego = rays_cam @ T_c2e[:3, :3].T
+    r_z = rays_ego[..., 2]
+    d_true = np.where(r_z < -0.05, -T_c2e[2, 3] / np.minimum(r_z, -1e-4), 20.0)
+    d_true = np.clip(d_true, 1.0, 40.0).astype(np.float32)
+
+    drift_factor = 1.35
+    d_perturbed = d_true / drift_factor
+    d_cal, est_scale = calibrate_depth_from_ground_plane(d_perturbed, K, T_c2e)
+
+    assert abs(est_scale - drift_factor) / drift_factor < 0.02
+    assert np.median(np.abs(d_cal[int(0.7 * H) :] - d_true[int(0.7 * H) :])) < 0.15
+
+
+def test_height_stratified_bev_separates_ground_and_obstacle():
+    bev_cfg = BEVConfig()
+    # Dense ground points along x in [0, 28], y in [-3.5, 3.5], z = 0.0 (>= 2 pts per BEV cell)
+    xs = np.linspace(0.0, 28.0, 140)
+    ys = np.linspace(-3.5, 3.5, 35)
+    gx, gy = np.meshgrid(xs, ys)
+    gnd_pts = np.stack([gx.ravel(), gy.ravel(), np.zeros(gx.size)], axis=1).astype(np.float32)
+
+    # Obstacle box at (15.0, 5.0, 1.0)
+    obs_pts = np.array([[15.0, 5.0, 1.0]] * 10, dtype=np.float32)
+    pts = np.concatenate([gnd_pts, obs_pts], axis=0)
+
+    bev, _ = splat_points_to_height_stratified_bev(pts, bev_cfg)
+    assert bev.shape == (2, bev_cfg.nx, bev_cfg.ny)
+
+    # Ground channel populated along corridor, obstacle channel empty on corridor
+    ix_road = int((15.0 - bev_cfg.x_min) / bev_cfg.resolution)
+    iy_road = int((0.0 - bev_cfg.y_min) / bev_cfg.resolution)
+    iy_obs = int((5.0 - bev_cfg.y_min) / bev_cfg.resolution)
+    assert bev[1, ix_road, iy_road] > 0.4
+    assert bev[0, ix_road, iy_road] == 0.0
+    assert bev[0, ix_road, iy_obs] > 0.8
+
+    # Check differentiable physics energy: safe trajectory along y=0 has E_obs ~ 0, E_road ~ 0
+    verifier = GeoEnergyVerifier4D(bev_cfg, GeoVerifyConfig().model, visual_dim=64, horizon=6)
+    bev_probs = torch.from_numpy(bev).unsqueeze(0).unsqueeze(0).expand(1, 6, 2, bev_cfg.nx, bev_cfg.ny)
+    safe_traj = torch.zeros(1, 1, 6, 3)
+    for t in range(6):
+        safe_traj[0, 0, t, 0] = 6.0 + 3.0 * t
+    e_obs, e_road = verifier.compute_4d_physics_energy(safe_traj, bev_probs)
+    assert e_obs.item() < 0.05
+    assert e_road.item() < 0.05
+
+
+def test_visibility_mask_culls_occluded_cells_behind_obstacle():
+    bev_cfg = BEVConfig()
+    K, T_c2e, hw = _pinhole_camera()
+
+    obs_ref = np.zeros((bev_cfg.nx, bev_cfg.ny), dtype=np.float32)
+    # Place an obstacle wall at x = 12m, y in [-2, 2]
+    ix_wall = int((12.0 - bev_cfg.x_min) / bev_cfg.resolution)
+    iy0 = int((-2.0 - bev_cfg.y_min) / bev_cfg.resolution)
+    iy1 = int((2.0 - bev_cfg.y_min) / bev_cfg.resolution)
+    obs_ref[ix_wall, iy0:iy1] = 1.0
+
+    vis = compute_multiview_visibility_mask(bev_cfg, [K], [T_c2e], [hw], obs_bev_ref=obs_ref)
+    ix_front = int((8.0 - bev_cfg.x_min) / bev_cfg.resolution)
+    ix_behind = int((20.0 - bev_cfg.x_min) / bev_cfg.resolution)
+    iy_center = int((0.0 - bev_cfg.y_min) / bev_cfg.resolution)
+
+    assert vis[ix_front, iy_center] == 1.0
+    assert vis[ix_behind, iy_center] == 0.0
+
+
+def test_sat_obb_collision_exactness():
+    ego_traj = np.array([[10.0, 0.0, 0.0], [15.0, 0.0, 0.3]], dtype=np.float32)
+    # Step 0: overlapping rotated box; Step 1: separated parallel box
+    gt_boxes = [
+        [[11.5, 0.8, 0.4, 4.0, 1.8]],
+        [[15.0, 4.5, 0.3, 4.0, 1.8]],
+    ]
+    coll = check_obb_collision_sat(ego_traj, gt_boxes, ego_length=4.5, ego_width=2.0)
+    assert coll[0] == True
+    assert coll[1] == False
+
+
+def test_forecaster_verifier_gradients_and_modes():
+    cfg = GeoVerifyConfig()
+    cfg.model.d_model = 128
+    cfg.model.num_heads = 4
+    ds = SyntheticDynamicTrafficDataset(num_samples=4, split="train", bev_cfg=cfg.bev, horizon=6, visual_dim=128)
+    batch = {
+        "vis_tokens": torch.stack([ds[i]["vis_tokens"] for i in range(2)]),
+        "z_fut_pooled": torch.stack([ds[i]["z_fut_pooled"] for i in range(2)]),
+        "bev_t0": torch.stack([ds[i]["bev_t0"] for i in range(2)]),
+        "vis_t0": torch.stack([ds[i]["vis_t0"] for i in range(2)]),
+        "bev_future": torch.stack([ds[i]["bev_future"] for i in range(2)]),
+        "vis_future": torch.stack([ds[i]["vis_future"] for i in range(2)]),
+        "ego_kin": torch.stack([ds[i]["ego_kin"] for i in range(2)]),
+        "expert_traj": torch.stack([ds[i]["expert_traj"] for i in range(2)]),
+        "command": torch.tensor([ds[i]["command"] for i in range(2)], dtype=torch.long),
+    }
+
+    prop_gen = KinematicLatticeProposalGenerator(horizon=6, num_proposals=32)
+    proposals = prop_gen.generate(batch["ego_kin"])
+    neg_trajs, severity = generate_counterfactual_negatives(
+        batch["expert_traj"], batch["bev_future"], batch["vis_future"], proposals, cfg.bev, num_neg=8
+    )
+
+    for mode in ("full_4d", "vjepa_only", "static_3d"):
+        cfg.model.forecaster_mode = mode
+        forecaster = GeoForecaster4D(cfg.bev, cfg.model, visual_dim=128, horizon=6)
+        verifier = GeoEnergyVerifier4D(cfg.bev, cfg.model, visual_dim=128, horizon=6)
+        base_scorer = BaseImitationScorer(d_model=cfg.model.d_model, horizon=6)
+
+        f_out = forecaster(batch["vis_tokens"], batch["bev_t0"], batch["vis_t0"], batch["ego_kin"])
+        assert f_out["probs"].shape == (2, 6, 2, cfg.bev.nx, cfg.bev.ny)
+        assert torch.isfinite(f_out["probs"]).all()
+
+        base_exp = base_scorer(batch["expert_traj"].unsqueeze(1), batch["ego_kin"], batch["command"]).squeeze(1)
+        base_neg = base_scorer(neg_trajs, batch["ego_kin"], batch["command"])
+
+        l_ver, _ = compute_verifier_loss(
+            verifier,
+            batch["expert_traj"],
+            neg_trajs,
+            severity,
+            f_out["probs"],
+            f_out["vis_flat"],
+            batch["command"],
+            batch["z_fut_pooled"],
+            base_exp,
+            base_neg,
+        )
+        if mode != "static_3d":
+            l_geo, _ = compute_4d_geo_loss(
+                f_out["logits"], f_out["probs"], batch["bev_future"], batch["vis_future"], cfg.bev
+            )
+            total = l_geo + l_ver
+        else:
+            total = l_ver
+
+        total.backward()
+        assert torch.isfinite(total)
+
+        # Verify differentiable physics energy propagates gradient into forecaster logits
+        if mode == "full_4d":
+            has_grad = any(p.grad is not None and p.grad.abs().sum() > 0 for p in forecaster.parameters())
+            assert has_grad
+
+        n_params_m = (
+            sum(p.numel() for p in forecaster.parameters())
+            + sum(p.numel() for p in verifier.parameters())
+        ) / 1e6
+        assert 0.5 <= n_params_m <= 12.0
