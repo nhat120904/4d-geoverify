@@ -179,6 +179,69 @@ class AnchorVocabularyProposalGenerator(BaseProposalProvider):
         return self.anchors.to(device=ego_kin.device, dtype=ego_kin.dtype).unsqueeze(0).expand(B, -1, -1, -1).clone()
 
 
+def generate_local_corridor_around_base(
+    base_traj: torch.Tensor,
+    prior_sigma: float = 2.5,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Generate a 33-trajectory local S-curve + speed corridor around a base planner trajectory.
+
+    Index 0 is the exact base trajectory (score = 0.0), preserving safe base planner behavior
+    while providing smooth collision-avoidance lane shifts and speed modulations.
+
+    Args:
+        base_traj: (B, H, 3) or (H, 3) tensor [x, y, yaw]
+    Returns:
+        proposals:   (B, 33, H, 3)
+        base_scores: (B, 33) Gaussian prior scores <= 0.0
+    """
+    if base_traj.ndim == 2:
+        base_traj = base_traj.unsqueeze(0)
+    B, H, _ = base_traj.shape
+    device = base_traj.device
+    dtype = base_traj.dtype
+
+    u = torch.linspace(1.0 / H, 1.0, H, device=device, dtype=dtype).view(1, 1, H)
+    s_u = 10.0 * u.pow(3) - 15.0 * u.pow(4) + 6.0 * u.pow(5)
+
+    # Smooth longitudinal speed scales x lateral S-curve shifts (4 x 8 = 32 modes) + exact base = 33
+    speed_scales = torch.tensor([0.35, 0.65, 1.0, 1.15], device=device, dtype=dtype)
+    lat_shifts = torch.tensor([-3.8, -2.6, -1.6, -0.8, 0.0, 0.8, 1.6, 2.6, 3.8], device=device, dtype=dtype)
+
+    base_xy = base_traj[:, :, :2]  # (B, H, 2)
+    base_yaw = base_traj[:, :, 2]  # (B, H)
+    # Normal vector perpendicular to local heading at each waypoint
+    nx = -torch.sin(base_yaw)
+    ny = torch.cos(base_yaw)
+
+    modes = [base_traj.unsqueeze(1)]
+    for sc in speed_scales:
+        for lat in lat_shifts:
+            if abs(float(sc.item()) - 1.0) < 1e-4 and abs(float(lat.item())) < 1e-4:
+                continue
+            scaled_xy = base_xy * sc
+            offset = (lat * s_u).squeeze(0).squeeze(0).view(1, H)  # (1, H)
+            px = scaled_xy[..., 0] + offset * nx
+            py = scaled_xy[..., 1] + offset * ny
+            mod_xy = torch.stack([px, py], dim=-1)
+            # Recompute smooth heading along modified path
+            diffs = torch.zeros_like(mod_xy)
+            diffs[:, 0] = mod_xy[:, 1] - mod_xy[:, 0] if H > 1 else mod_xy[:, 0]
+            if H > 1:
+                diffs[:, 1:] = mod_xy[:, 1:] - mod_xy[:, :-1]
+            spd = torch.norm(diffs, dim=-1)
+            new_yaw = torch.where(
+                spd > 0.15,
+                torch.atan2(diffs[..., 1], diffs[..., 0]),
+                base_yaw,
+            )
+            modes.append(torch.stack([px, py, new_yaw], dim=-1).unsqueeze(1))
+
+    proposals = torch.cat(modes[:33], dim=1)  # (B, 33, H, 3)
+    mean_l2 = torch.norm(proposals[..., :2] - base_xy.unsqueeze(1), dim=-1).mean(dim=-1)
+    base_scores = -mean_l2 / max(prior_sigma, 1e-3)
+    return proposals, base_scores
+
+
 class BaseImitationScorer(nn.Module):
     """Lightweight base planner scorer trained purely with imitation (blind to 4D collisions).
 

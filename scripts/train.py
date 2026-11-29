@@ -71,6 +71,7 @@ def build_datasets(
         val_ds = CachedGeoVerifyDataset(cache_dir, split="val")
         sample0 = train_ds[0]
         vis_dim = int(sample0["vis_tokens"].shape[-1])
+        cfg.encoder.future_horizon = int(sample0["expert_traj"].shape[0])
         return train_ds, val_ds, vis_dim
 
     raise ValueError(f"Unknown dataset type: {dataset_type}")

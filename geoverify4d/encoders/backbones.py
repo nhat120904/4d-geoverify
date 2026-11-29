@@ -39,7 +39,10 @@ class VJEPA2EncoderWrapper(nn.Module):
         self.patch_grid = patch_grid
         self.processor = AutoVideoProcessor.from_pretrained(model_id)
         dtype = torch.float16 if self.device_obj.type == "cuda" else torch.float32
-        self.model = AutoModel.from_pretrained(model_id, torch_dtype=dtype)
+        try:
+            self.model = AutoModel.from_pretrained(model_id, dtype=dtype)
+        except TypeError:
+            self.model = AutoModel.from_pretrained(model_id, torch_dtype=dtype)
         self.model.to(self.device_obj)
         self.model.eval()
         for p in self.model.parameters():
@@ -160,24 +163,33 @@ class MetricDepthWrapper(nn.Module):
             p.requires_grad_(False)
 
     @torch.inference_mode()
-    def estimate_depths(self, images: Sequence[Image.Image]) -> list[np.ndarray]:
+    def estimate_depths(
+        self, images: Sequence[Image.Image], batch_size: int = 12
+    ) -> list[np.ndarray]:
         """Estimate metric depth maps (in meters) at each image's native resolution."""
         rgb_imgs = [img.convert("RGB") for img in images]
-        inputs = self.processor(images=rgb_imgs, return_tensors="pt")
-        inputs = {k: v.to(self.device_obj) for k, v in inputs.items()}
-        outputs = self.model(**inputs)
-        pred = outputs.predicted_depth.float().cpu()  # (N, Hd, Wd)
-
         depths: list[np.ndarray] = []
-        for idx, img in enumerate(rgb_imgs):
-            w, h = img.size
-            d = F.interpolate(
-                pred[idx : idx + 1].unsqueeze(1),
-                size=(h, w),
-                mode="bilinear",
-                align_corners=False,
-            )[0, 0].numpy()
-            depths.append(d.astype(np.float32))
+
+        for start in range(0, len(rgb_imgs), max(1, batch_size)):
+            chunk = rgb_imgs[start : start + batch_size]
+            inputs = self.processor(images=chunk, return_tensors="pt")
+            inputs = {k: v.to(self.device_obj) for k, v in inputs.items()}
+            if self.device_obj.type == "cuda":
+                with torch.amp.autocast("cuda", dtype=torch.float16):
+                    outputs = self.model(**inputs)
+            else:
+                outputs = self.model(**inputs)
+            pred = outputs.predicted_depth.float().cpu()  # (N, Hd, Wd)
+
+            for idx, img in enumerate(chunk):
+                w, h = img.size
+                d = F.interpolate(
+                    pred[idx : idx + 1].unsqueeze(1),
+                    size=(h, w),
+                    mode="bilinear",
+                    align_corners=False,
+                )[0, 0].numpy()
+                depths.append(d.astype(np.float32))
         return depths
 
 

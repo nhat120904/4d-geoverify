@@ -33,7 +33,13 @@ from geoverify4d.planners.proposals import (
 try:  # Official autonomousvision/navsim devkit classes when installed
     from navsim.agents.abstract_agent import AbstractAgent
     from navsim.common.dataclasses import AgentInput, SensorConfig, Trajectory
+    from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
 except ImportError:  # Lightweight standalone fallback for local tests without nuplan-devkit
+
+    @dataclass
+    class TrajectorySampling:  # type: ignore[no-redef]
+        time_horizon: float = 4.0
+        interval_length: float = 0.5
 
     @dataclass
     class SensorConfig:  # type: ignore[no-redef]
@@ -54,10 +60,20 @@ except ImportError:  # Lightweight standalone fallback for local tests without n
     @dataclass
     class Trajectory:  # type: ignore[no-redef]
         poses: np.ndarray
+        trajectory_sampling: Any = None
 
     AgentInput = Any  # type: ignore[misc, assignment]
 
-    class AbstractAgent:  # type: ignore[no-redef]
+    class AbstractAgent(torch.nn.Module):  # type: ignore[no-redef]
+        def __init__(
+            self,
+            trajectory_sampling: TrajectorySampling = TrajectorySampling(time_horizon=4.0, interval_length=0.5),
+            requires_scene: bool = False,
+        ) -> None:
+            super().__init__()
+            self.requires_scene = requires_scene
+            self._trajectory_sampling = trajectory_sampling
+
         def name(self) -> str:
             raise NotImplementedError
 
@@ -171,9 +187,15 @@ class GeoVerify4DNavsimAgent(AbstractAgent):
         external_proposal_fn: Optional[Callable[[Any], Tuple[np.ndarray, Optional[np.ndarray]]]] = None,
         device: str = "auto",
         use_mock_encoders: bool = False,
+        trajectory_sampling: Optional[TrajectorySampling] = None,
     ) -> None:
-        super().__init__()
-        self.cfg = GeoVerifyConfig.from_yaml(config_path)
+        cfg = GeoVerifyConfig.from_yaml(config_path)
+        ts = trajectory_sampling or TrajectorySampling(
+            time_horizon=float(cfg.encoder.future_horizon) * 0.5,
+            interval_length=0.5,
+        )
+        super().__init__(trajectory_sampling=ts, requires_scene=False)
+        self.cfg = cfg
         self.checkpoint_path = checkpoint_path
         self.anchor_vocab_path = anchor_vocab_path
         self.external_proposal_fn = external_proposal_fn
@@ -358,4 +380,4 @@ class GeoVerify4DNavsimAgent(AbstractAgent):
         v_out = self.verifier(proposals, base_scores, f_out["probs"], f_out["vis_flat"], command)
         best_idx = int(v_out["total_scores"][0].argmax().item())
         best_poses = proposals[0, best_idx].detach().cpu().numpy().astype(np.float32)
-        return Trajectory(best_poses)
+        return Trajectory(best_poses, self._trajectory_sampling)

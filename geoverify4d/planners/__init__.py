@@ -7,6 +7,7 @@ from geoverify4d.planners.proposals import (
     KinematicLatticeProposalGenerator,
     MultimodalSplineProposalGenerator,
     build_kmeans_vocabulary,
+    generate_local_corridor_around_base,
 )
 
 __all__ = [
@@ -15,5 +16,6 @@ __all__ = [
     "MultimodalSplineProposalGenerator",
     "AnchorVocabularyProposalGenerator",
     "build_kmeans_vocabulary",
+    "generate_local_corridor_around_base",
     "BaseImitationScorer",
 ]

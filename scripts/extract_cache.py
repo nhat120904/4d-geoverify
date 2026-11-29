@@ -33,11 +33,15 @@ def main() -> None:
     parser.add_argument("--max-scenes", type=int, default=None)
     parser.add_argument("--window-stride", type=int, default=1)
     parser.add_argument("--max-samples", type=int, default=None)
-    parser.add_argument("--val-scenes", type=int, default=2)
+    parser.add_argument("--val-scenes", type=int, default=None)
+    parser.add_argument("--future-horizon", type=int, default=None)
+    parser.add_argument("--depth-batch-size", type=int, default=12)
     parser.add_argument("--device", type=str, default="auto")
     args = parser.parse_args()
 
     cfg = GeoVerifyConfig.from_yaml(args.config)
+    if args.future_horizon is not None:
+        cfg.encoder.future_horizon = args.future_horizon
     if args.encoder is not None:
         cfg.encoder.visual_backend = args.encoder
         if args.encoder == "dinov2" and args.visual_model_id is None:
@@ -58,6 +62,7 @@ def main() -> None:
         num_history_frames=cfg.encoder.num_history_frames,
         future_horizon=cfg.encoder.future_horizon,
         max_scenes=args.max_scenes,
+        require_files_exist=True,
     )
     if args.window_stride > 1:
         windows = windows[:: args.window_stride]
@@ -91,36 +96,42 @@ def main() -> None:
     print(f"[cache] Loading frozen depth encoder: {cfg.encoder.depth_model_id}")
     depth_encoder = MetricDepthWrapper(model_id=cfg.encoder.depth_model_id, device=args.device)
 
-    # Step 1: Run Metric Depth once per unique keyframe across pending windows
+    # Step 1: Run batched Metric Depth once per unique keyframe across pending windows
     unique_tokens = sorted({tok for w in pending_windows for tok in (w.history_tokens[-1:] + w.future_tokens)})
     lifted_cache: Dict[str, Tuple[np.ndarray, List[np.ndarray], List[np.ndarray], List[Tuple[int, int]]]] = {}
     all_scales: List[float] = []
 
-    print(f"[cache] Extracting & calibrating 3-camera metric depth for {len(unique_tokens)} unique keyframes...")
-    for tok in tqdm(unique_tokens, desc="Depth+Lift"):
-        imgs = []
-        Ks = []
-        T_c2es = []
-        hws = []
-        for ch in cfg.bev.front_cameras:
-            img_path, K, T_c2e, _, hw = index.get_camera_frame(tok, ch)
-            imgs.append(Image.open(img_path).convert("RGB"))
-            Ks.append(K)
-            T_c2es.append(T_c2e)
-            hws.append(hw)
+    n_cams = len(cfg.bev.front_cameras)
+    kf_batch = max(1, args.depth_batch_size // max(1, n_cams))
+    print(f"[cache] Extracting & calibrating 3-camera metric depth for {len(unique_tokens)} unique keyframes (batch={kf_batch} kf)...")
+    for start in tqdm(range(0, len(unique_tokens), kf_batch), desc="Depth+Lift"):
+        tok_chunk = unique_tokens[start : start + kf_batch]
+        flat_imgs: List[Image.Image] = []
+        meta_chunk = []
+        for tok in tok_chunk:
+            Ks, T_c2es, hws = [], [], []
+            for ch in cfg.bev.front_cameras:
+                img_path, K, T_c2e, _, hw = index.get_camera_frame(tok, ch)
+                flat_imgs.append(Image.open(img_path).convert("RGB"))
+                Ks.append(K)
+                T_c2es.append(T_c2e)
+                hws.append(hw)
+            meta_chunk.append((tok, Ks, T_c2es, hws))
 
-        depths = depth_encoder.estimate_depths(imgs)
-        pts_ego, scales = lift_multiview_depth_to_ego_points(
-            depths,
-            Ks,
-            T_c2es,
-            min_depth=cfg.bev.min_depth,
-            max_depth=cfg.bev.max_depth,
-            stride=3,
-            calibrate_ground=True,
-        )
-        all_scales.extend(scales)
-        lifted_cache[tok] = (pts_ego, Ks, T_c2es, hws)
+        flat_depths = depth_encoder.estimate_depths(flat_imgs, batch_size=args.depth_batch_size)
+        for idx_k, (tok, Ks, T_c2es, hws) in enumerate(meta_chunk):
+            depths = flat_depths[idx_k * n_cams : (idx_k + 1) * n_cams]
+            pts_ego, scales = lift_multiview_depth_to_ego_points(
+                depths,
+                Ks,
+                T_c2es,
+                min_depth=cfg.bev.min_depth,
+                max_depth=cfg.bev.max_depth,
+                stride=3,
+                calibrate_ground=True,
+            )
+            all_scales.extend(scales)
+            lifted_cache[tok] = (pts_ego, Ks, T_c2es, hws)
 
     print(
         f"[cache] Ground-plane depth calibration scales: "

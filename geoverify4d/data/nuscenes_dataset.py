@@ -67,7 +67,7 @@ class NuScenesMiniIndex:
         dataroot: str | Path,
         version: str = "v1.0-mini",
         front_cameras: Tuple[str, ...] = ("CAM_FRONT_LEFT", "CAM_FRONT", "CAM_FRONT_RIGHT"),
-        val_scene_count: int = 3,
+        val_scene_count: Optional[int] = None,
     ) -> None:
         self.dataroot = Path(dataroot)
         self.version_dir = self.dataroot / version
@@ -95,7 +95,6 @@ class NuScenesMiniIndex:
         for sd in self.tables["sample_data"].values():
             if not sd.get("is_key_frame", False):
                 continue
-            cs = self.tables["calibrated_sensor"][sd["calibrated_sensor_token"]]
             # channel is stored in filename path like samples/CAM_FRONT/...
             channel = sd["filename"].split("/")[1] if "/" in sd["filename"] else ""
             if channel in self.front_cameras:
@@ -108,7 +107,10 @@ class NuScenesMiniIndex:
 
         # Deterministic scene-level train/val split
         scenes = sorted(self.tables["scene"].values(), key=lambda s: s["name"])
-        n_val = min(max(1, val_scene_count), max(1, len(scenes) - 1))
+        if val_scene_count is None:
+            n_val = max(1, int(round(0.18 * len(scenes)))) if len(scenes) > 20 else min(2, max(1, len(scenes) - 1))
+        else:
+            n_val = min(max(1, val_scene_count), max(1, len(scenes) - 1))
         self.val_scenes = {s["name"] for s in scenes[-n_val:]}
         self.scenes = scenes
 
@@ -117,6 +119,7 @@ class NuScenesMiniIndex:
         num_history_frames: int = 4,
         future_horizon: int = 6,
         max_scenes: Optional[int] = None,
+        require_files_exist: bool = True,
     ) -> List[FrameWindow]:
         """Build continuous sliding windows strictly within each scene."""
         windows: List[FrameWindow] = []
@@ -142,11 +145,18 @@ class NuScenesMiniIndex:
             for t in range(min_idx, max_idx + 1):
                 hist_toks = tokens[t - num_history_frames + 1 : t + 1]
                 fut_toks = tokens[t + 1 : t + 1 + future_horizon]
-                # Ensure all front cameras exist for all frames in the window
+                # Ensure all front cameras exist (and optionally exist on disk for partial trainval blobs)
                 ok = True
                 for s_tok in hist_toks + fut_toks:
-                    if not all((s_tok, ch) in self.cam_sd_by_sample for ch in self.front_cameras):
-                        ok = False
+                    for ch in self.front_cameras:
+                        sd = self.cam_sd_by_sample.get((s_tok, ch))
+                        if sd is None:
+                            ok = False
+                            break
+                        if require_files_exist and not (self.dataroot / sd["filename"]).exists():
+                            ok = False
+                            break
+                    if not ok:
                         break
                 if ok:
                     windows.append(
