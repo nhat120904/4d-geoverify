@@ -111,6 +111,7 @@ def main() -> None:
     parser.add_argument("--work-dir", type=str, default="outputs/navhard")
     parser.add_argument("--metric-cache-path", type=str, default=None)
     parser.add_argument("--split", type=str, default="navhard_two_stage")
+    parser.add_argument("--num-workers", type=int, default=8)
     args = parser.parse_args()
 
     devkit_root = Path(os.environ["NAVSIM_DEVKIT_ROOT"])
@@ -144,6 +145,8 @@ def main() -> None:
             f"synthetic_scenes_path={data_root / 'navhard_two_stage' / 'synthetic_scene_pickles'}",
             f"experiment_name={exp_name}",
             "worker=single_machine_thread_pool",
+            "worker.use_process_pool=True",
+            f"worker.max_workers={args.num_workers}",
         ]
         print(f"\n=== Scoring {variant} ===")
         subprocess.check_call(cmd)
