@@ -111,7 +111,7 @@ def main() -> None:
     parser.add_argument("--work-dir", type=str, default="outputs/navhard")
     parser.add_argument("--metric-cache-path", type=str, default=None)
     parser.add_argument("--split", type=str, default="navhard_two_stage")
-    parser.add_argument("--num-workers", type=int, default=8)
+    parser.add_argument("--num-workers", type=int, default=min(8, os.cpu_count() or 2))
     args = parser.parse_args()
 
     devkit_root = Path(os.environ["NAVSIM_DEVKIT_ROOT"])

@@ -53,6 +53,16 @@ def _extract_kin_and_cmd(ego_statuses) -> tuple[np.ndarray, int]:
     return np.asarray(rows, dtype=np.float32), cmd
 
 
+def _compute_ltf_poses(ltf_agent: TransfuserAgent, agent_input, device: torch.device) -> np.ndarray:
+    features: Dict[str, torch.Tensor] = {}
+    for builder in ltf_agent.get_feature_builders():
+        features.update(builder.compute_features(agent_input))
+    batch = {k: v.unsqueeze(0).to(device) for k, v in features.items()}
+    with torch.no_grad():
+        predictions = ltf_agent.forward(batch)
+    return predictions["trajectory"].squeeze(0).detach().cpu().numpy().astype(np.float32)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Dump navhard_two_stage inputs and run Latent TransFuser (LTF)")
     parser.add_argument("--ltf-checkpoint", type=str, default="checkpoints/ltf_seed_0.ckpt")
@@ -129,8 +139,8 @@ def main() -> None:
         trajectory_sampling=ts,
     )
     ltf_agent.initialize()
-    if torch.cuda.is_available():
-        ltf_agent.cuda()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    ltf_agent.to(device)
     ltf_agent.eval()
 
     stage1_tokens = list(loader.tokens_stage_one)
@@ -149,8 +159,7 @@ def main() -> None:
     ]:
         for tok in tqdm(tokens, desc=f"LTF+{stage_name}"):
             agent_input = loader.get_agent_input_from_token(tok)
-            traj = ltf_agent.compute_trajectory(agent_input)
-            poses = np.asarray(traj.poses, dtype=np.float32)
+            poses = _compute_ltf_poses(ltf_agent, agent_input, device)
             pred_dict[tok] = Trajectory(poses, ts)
 
             cam_paths = {}
