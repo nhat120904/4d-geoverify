@@ -253,3 +253,50 @@ def test_extract_command_and_kinematics_wrapped_yaw_rate_from_ego_pose():
     # Wrapped angular difference across pi -> -pi yields positive ~ +0.14 rad/s, NOT giant negative jump!
     assert torch.all(ego_kin[0, :, 4] > 0.10)
     assert torch.all(ego_kin[0, :, 4] < 0.20)
+
+
+def test_build_oracle_navsim_bevs_transforms_and_splats():
+    from geoverify4d.config import BEVConfig
+    from scripts.eval_navhard_oracle4d import build_oracle_navsim_bevs
+
+    bev_cfg = BEVConfig()
+    bev_t0 = torch.zeros(2, bev_cfg.nx, bev_cfg.ny, dtype=torch.float32)
+    bev_t0[1, 15:65, 30:50] = 0.90  # Ground road
+
+    # Ego at global (100, 50), heading = +pi/2 (facing global +y)
+    ego_xyh = (100.0, 50.0, float(np.pi / 2.0))
+
+    # Moving car 12m ahead in ego +x (= global (100, 62)) moving forward in ego +x at 8 m/s (= global vy = +8)
+    # Static car at ego (+16, +4) (= global (96, 66)) with vel = 0
+    ix_mov = int((12.0 - bev_cfg.x_min) / bev_cfg.resolution)
+    iy_mov = int((0.0 - bev_cfg.y_min) / bev_cfg.resolution)
+    ix_stat = int((16.0 - bev_cfg.x_min) / bev_cfg.resolution)
+    iy_stat = int((4.0 - bev_cfg.y_min) / bev_cfg.resolution)
+    bev_t0[0, ix_mov - 1 : ix_mov + 2, iy_mov - 1 : iy_mov + 2] = 0.95
+    bev_t0[0, ix_stat - 1 : ix_stat + 2, iy_stat - 1 : iy_stat + 2] = 0.95
+
+    curr_objs = [
+        (100.0, 62.0, float(np.pi / 2.0), 4.2, 2.0, 0.0, 8.0),
+        (96.0, 66.0, float(np.pi / 2.0), 4.2, 2.0, 0.0, 0.0),
+    ]
+    fut_objs = [
+        [
+            (100.0, 62.0 + 8.0 * (0.5 * (h + 1)), float(np.pi / 2.0), 4.2, 2.0, 0.0, 8.0),
+            (96.0, 66.0, float(np.pi / 2.0), 4.2, 2.0, 0.0, 0.0),
+        ]
+        for h in range(8)
+    ]
+    p_flow, p_gtbox = build_oracle_navsim_bevs(bev_t0, ego_xyh, curr_objs, fut_objs, bev_cfg, horizon=8, dt=0.5)
+    assert p_flow.shape == (8, 2, bev_cfg.nx, bev_cfg.ny)
+    assert p_gtbox.shape == (8, 2, bev_cfg.nx, bev_cfg.ny)
+
+    # At h=1 (t=1.0s), moving car moves from x=12m -> x=20m (+16 cells) cleanly without ghosting
+    ix_20 = int((20.0 - bev_cfg.x_min) / bev_cfg.resolution)
+    assert p_flow[1, 0, ix_mov, iy_mov].item() < 0.01
+    assert p_flow[1, 0, ix_20, iy_mov].item() > 0.90
+    assert p_gtbox[1, 0, ix_mov, iy_mov].item() < 0.01
+    assert p_gtbox[1, 0, ix_20, iy_mov].item() > 0.90
+
+    # Static car remains fixed at (16, 4) across all steps
+    assert (p_flow[:, 0, ix_stat, iy_stat] > 0.90).all()
+    assert (p_gtbox[:, 0, ix_stat, iy_stat] > 0.90).all()

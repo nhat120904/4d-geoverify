@@ -234,16 +234,6 @@ class GeoForecaster4D(nn.Module):
         nn.init.normal_(self.vel_head.weight, std=1e-5)
         nn.init.zeros_(self.vel_head.bias)
 
-        self.res_horizon_emb = nn.Parameter(torch.randn(horizon, 32, 1, 1) * 0.02)
-        self.res_fuse = nn.Sequential(
-            nn.Conv2d(64, 32, kernel_size=3, padding=1, bias=False),
-            nn.GroupNorm(8, 32),
-            nn.GELU(),
-        )
-        self.res_disp_head = nn.Conv2d(32, 2, kernel_size=3, padding=1)
-        nn.init.normal_(self.res_disp_head.weight, std=1e-5)
-        nn.init.zeros_(self.res_disp_head.bias)
-
     def encode_visual_tokens(self, vis_tokens: torch.Tensor) -> torch.Tensor:
         """Project (B, N_cam, T_tok, Hp, Wp, D_vis) -> (B, N_tokens, d_model)."""
         B, N_cam, T_tok, Hp, Wp, _ = vis_tokens.shape
@@ -313,14 +303,10 @@ class GeoForecaster4D(nn.Module):
 
             vel_bev = 20.0 * torch.tanh(self.vel_head(feat80))  # (B, 2, 80, 80) in m/s
 
-            dt = 0.5
-            disp_steps = []
-            for t in range(self.horizon):
-                h_emb = self.res_horizon_emb[t : t + 1].expand(B, -1, self.bev_cfg.nx, self.bev_cfg.ny)
-                res_feat = self.res_fuse(torch.cat([feat80, h_emb], dim=1))
-                res_t = 3.0 * torch.tanh(self.res_disp_head(res_feat))
-                disp_steps.append(vel_bev * ((t + 1) * dt) + res_t)
-            disp_bev = torch.stack(disp_steps, dim=1)  # (B, H, 2, 80, 80)
+            taus = (
+                torch.arange(1, self.horizon + 1, device=vel_bev.device, dtype=vel_bev.dtype) * 0.5
+            ).view(1, self.horizon, 1, 1, 1)
+            disp_bev = vel_bev.unsqueeze(1) * taus  # (B, H, 2, 80, 80) in meters
 
             obs_pred = noisy_or_forward_splat(bev_t0[:, 0], disp_bev, self.bev_cfg)
             gnd_pred = bev_t0[:, 1].unsqueeze(1).expand(
@@ -530,17 +516,14 @@ def compute_4d_flow_loss(
     time_w = torch.linspace(1.0, 0.75, H, device=device, dtype=dtype).view(1, H, 1, 1)
 
     vis = (vis_future[:, :, 0] > 0.5).to(dtype)  # (B, H, nx, ny)
-    vis0 = (vis_t0[:, 0:1] > 0.5).to(dtype)  # (B, 1, nx, ny)
+    del vis_t0  # kept in signature for API stability
     obs_pred = probs[:, :, 0]  # (B, H, nx, ny)
     obs_safe = 1e-4 + (1.0 - 2e-4) * obs_pred
     obs_logits = torch.log(obs_safe / (1.0 - obs_safe))
     obs_tgt = (bev_future[:, :, 0] >= 0.35).to(dtype)
 
-    # Self-supervised dynamic-change reweighting (no box labels used!)
-    change_mask = ((bev_future[:, :, 0] - bev_t0[:, 0:1]).abs() > 0.25).to(dtype) * vis * vis0
-    w_dyn = vis * radial_w * time_w * (1.0 + 4.0 * change_mask)
-
-    loss_bce = _focal_bce_with_logits(obs_logits, obs_tgt, w_dyn, pos_weight=2.0)
+    w_clean = vis * radial_w * time_w
+    loss_bce = _focal_bce_with_logits(obs_logits, obs_tgt, w_clean, pos_weight=1.0)
     loss_dice = _soft_dice_loss(obs_pred, obs_tgt, vis)
 
     # Multi-scale pyramid matching (k=5, k=11) prevents zero-gradient collapse across large shifts
@@ -561,7 +544,7 @@ def compute_4d_flow_loss(
         diff = F.smooth_l1_loss(p_blur, t_blur, beta=0.1, reduction="none") * valid_blur
         loss_pyr = loss_pyr + weight_k * (diff.sum() / valid_blur.sum().clamp(min=1.0))
 
-    # Edge-aware velocity smoothness + tiny empty-cell velocity anchor
+    # Edge-aware velocity smoothness + incompressible (zero-divergence) penalty + tiny empty anchor
     obs_t0 = bev_t0[:, 0:1].to(dtype)  # (B, 1, nx, ny)
     gx_v = (vel_bev[:, :, 1:, :] - vel_bev[:, :, :-1, :]).abs()
     gy_v = (vel_bev[:, :, :, 1:] - vel_bev[:, :, :, :-1]).abs()
@@ -569,10 +552,16 @@ def compute_4d_flow_loss(
     gy_o = (obs_t0[:, :, :, 1:] - obs_t0[:, :, :, :-1]).abs()
     loss_smooth = (gx_v * torch.exp(-4.0 * gx_o)).mean() + (gy_v * torch.exp(-4.0 * gy_o)).mean()
 
+    dvx_dx = vel_bev[:, 0:1, 1:, :] - vel_bev[:, 0:1, :-1, :]
+    dvy_dy = vel_bev[:, 1:2, :, 1:] - vel_bev[:, 1:2, :, :-1]
+    div = dvx_dx[:, :, :, :-1] + dvy_dy[:, :, :-1, :]
+    occ_mask = (obs_t0 >= 0.25).to(dtype)
+    loss_div = (div.pow(2) * occ_mask[:, :, :-1, :-1]).mean()
+
     empty_mask = (obs_t0 < 0.1).to(dtype)
     loss_empty = (vel_bev.pow(2) * empty_mask).mean()
 
-    total = loss_bce + 0.75 * loss_dice + loss_pyr + 0.02 * loss_smooth + 1e-3 * loss_empty
+    total = loss_bce + 0.75 * loss_dice + loss_pyr + 0.05 * loss_smooth + 0.05 * loss_div + 1e-3 * loss_empty
     stats = {
         "loss_4d_total": float(total.detach().item()),
         "loss_obs": float((loss_bce + 0.75 * loss_dice).detach().item()),

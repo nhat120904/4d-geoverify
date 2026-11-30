@@ -188,7 +188,11 @@ def _adapt_horizon_state_dict(
         dst = F.interpolate(src, size=tgt_h, mode="linear", align_corners=False)
         f_state["horizon_emb"] = dst.squeeze(0).T.unsqueeze(-1).unsqueeze(-1)
 
-    if "res_horizon_emb" in f_state and f_state["res_horizon_emb"].shape != forecaster.res_horizon_emb.shape:
+    if (
+        hasattr(forecaster, "res_horizon_emb")
+        and "res_horizon_emb" in f_state
+        and f_state["res_horizon_emb"].shape != forecaster.res_horizon_emb.shape
+    ):
         src = f_state["res_horizon_emb"].squeeze(-1).squeeze(-1).T.unsqueeze(0)
         tgt_h = forecaster.res_horizon_emb.shape[0]
         dst = F.interpolate(src, size=tgt_h, mode="linear", align_corners=False)

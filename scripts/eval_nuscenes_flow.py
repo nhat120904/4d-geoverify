@@ -25,7 +25,11 @@ from geoverify4d.data.nuscenes_dataset import (
     ensure_nuscenes_meta,
 )
 from geoverify4d.encoders.backbones import resolve_device
-from geoverify4d.models.forecaster_4d import GeoForecaster4D, anchor_4d_probs_with_t0
+from geoverify4d.models.forecaster_4d import (
+    GeoForecaster4D,
+    anchor_4d_probs_with_t0,
+    noisy_or_forward_splat,
+)
 from geoverify4d.models.verifier import GeoEnergyVerifier4D
 
 
@@ -275,7 +279,14 @@ def evaluate_forecaster_variant(
         vis_t0 = batch["vis_t0"].to(device)
         ego_kin = batch["ego_kin"].to(device)
 
-        if forecaster_mode == "static_3d" or forecaster is None:
+        if forecaster_mode == "oracle_gt_vel":
+            vel_np = np.stack([gt_records[cursor + i]["gt_vel_t0"] for i in range(B)], axis=0).astype(np.float32)
+            vel_t = torch.from_numpy(vel_np).to(device=device, dtype=bev_t0.dtype)
+            taus = (torch.arange(1, H + 1, device=device, dtype=bev_t0.dtype) * 0.5).view(1, H, 1, 1, 1)
+            obs_or = noisy_or_forward_splat(bev_t0[:, 0], vel_t.unsqueeze(1) * taus, bev_cfg)
+            gnd_rep = bev_t0[:, 1].unsqueeze(1).expand(B, H, bev_cfg.nx, bev_cfg.ny)
+            probs = torch.stack([obs_or, gnd_rep], dim=2)
+        elif forecaster_mode == "static_3d" or forecaster is None:
             probs = bev_t0.unsqueeze(1).expand(B, H, 2, bev_cfg.nx, bev_cfg.ny)
             vel_np = np.zeros((B, 2, bev_cfg.nx, bev_cfg.ny), dtype=np.float32)
         else:
@@ -539,6 +550,12 @@ def main() -> None:
     )
     results.append(cf_res)
     win_stats_by_variant[str(cf_res["variant"])] = cf_ws
+
+    or_res, or_ws = evaluate_forecaster_variant(
+        "Oracle_GT_Vel (Ceiling)", None, "oracle_gt_vel", val_loader, gt_records, cfg.bev, device, return_per_window=True
+    )
+    results.append(or_res)
+    win_stats_by_variant[str(or_res["variant"])] = or_ws
 
     for spec in args.checkpoints:
         if "=" in spec:
