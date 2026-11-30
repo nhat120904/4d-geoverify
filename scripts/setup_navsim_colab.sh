@@ -71,16 +71,33 @@ for fname in \
   fi
 done
 
+if [ -d "${NAVHARD_DIR}/navhard_two_stage" ]; then
+  echo "Flattening double-nested ${NAVHARD_DIR}/navhard_two_stage -> ${NAVHARD_DIR} ..."
+  for item in "${NAVHARD_DIR}/navhard_two_stage/"*; do
+    [ -e "${item}" ] || continue
+    base="$(basename "${item}")"
+    if [ ! -e "${NAVHARD_DIR}/${base}" ]; then
+      mv "${item}" "${NAVHARD_DIR}/${base}"
+    fi
+  done
+  rm -rf "${NAVHARD_DIR}/navhard_two_stage"
+fi
+
 if [ ! -d "${NAVHARD_DIR}/synthetic_scene_pickles" ] || [ ! -d "${NAVHARD_DIR}/sensor_blobs" ]; then
   for fname in \
     navsim_v2.2_navhard_two_stage_curr_sensors.tar.gz \
     navsim_v2.2_navhard_two_stage_hist_sensors.tar.gz \
     navsim_v2.2_navhard_two_stage_scene_pickles.tar.gz; do
-    echo "Extracting ${fname} -> ${NAVHARD_DIR} ..."
-    tar -xzf "${PERSIST_ARCHIVES_DIR}/${fname}" -C "${NAVHARD_DIR}"
+    echo "Extracting ${fname} -> ${DATASET_DIR} ..."
+    tar -xzf "${PERSIST_ARCHIVES_DIR}/${fname}" -C "${DATASET_DIR}"
   done
 else
   echo "[skip] navhard_two_stage Stage-2 already extracted at ${NAVHARD_DIR}"
+fi
+
+if [ ! -d "${NAVHARD_DIR}/synthetic_scene_pickles" ] || [ ! -d "${NAVHARD_DIR}/sensor_blobs" ]; then
+  echo "ERROR: Missing synthetic_scene_pickles or sensor_blobs under ${NAVHARD_DIR}" >&2
+  exit 1
 fi
 
 echo "=== [5/6] Downloading/Restoring Stage-1 navsim_logs/test (476 MB) & front cameras (~1.1 GB) ==="
@@ -105,14 +122,14 @@ if [ -z "$(find "${DATASET_DIR}/navsim_logs/test" -maxdepth 1 -name '*.pkl' -pri
   rm -rf "${TMP_META}" && mkdir -p "${TMP_META}"
   echo "Extracting openscene_metadata_test.tgz -> ${DATASET_DIR}/navsim_logs/test ..."
   tar -xzf "${META_TEST_TGZ}" -C "${TMP_META}"
-  if [ -d "${TMP_META}/openscene-v1.1/meta_datas" ]; then
-    mv "${TMP_META}/openscene-v1.1/meta_datas/"*.pkl "${DATASET_DIR}/navsim_logs/test/"
-  elif [ -d "${TMP_META}/meta_datas" ]; then
-    mv "${TMP_META}/meta_datas/"*.pkl "${DATASET_DIR}/navsim_logs/test/"
-  else
-    find "${TMP_META}" -name '*.pkl' -exec mv -t "${DATASET_DIR}/navsim_logs/test/" {} +
-  fi
+  find "${TMP_META}" -type f -name '*.pkl' -exec mv -t "${DATASET_DIR}/navsim_logs/test/" {} +
   rm -rf "${TMP_META}"
+  PKL_COUNT="$(find "${DATASET_DIR}/navsim_logs/test" -maxdepth 1 -name '*.pkl' | wc -l)"
+  echo "[meta] Extracted ${PKL_COUNT} log pickle files into ${DATASET_DIR}/navsim_logs/test"
+  if [ "${PKL_COUNT}" -eq 0 ]; then
+    echo "ERROR: No .pkl files found after extracting openscene_metadata_test.tgz" >&2
+    exit 1
+  fi
 else
   echo "[skip] navsim_logs/test already extracted at ${DATASET_DIR}/navsim_logs/test"
 fi

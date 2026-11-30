@@ -18,7 +18,10 @@ from geoverify4d.planners.proposals import (
     build_kmeans_vocabulary,
 )
 from scripts.calibrate_navsim import calibrate_three_lambdas
-from scripts.fetch_navhard_stage1_sensors import select_needed_camera_splits
+from scripts.fetch_navhard_stage1_sensors import (
+    _find_extracted_sensor_root,
+    select_needed_camera_splits,
+)
 from scripts.score_navhard_submissions import parse_navsim_score_csv
 
 
@@ -177,3 +180,14 @@ def test_select_needed_camera_splits_maps_missing_logs():
         ("openscene_sensor_test_10", ["log_a"]),
     ]
     assert select_needed_camera_splits([], split_map) == []
+
+
+def test_find_extracted_sensor_root_handles_nested_test_dir(tmp_path):
+    log_name = "2021.05.25.14.26.37_veh-27_04122_04279"
+    cam_dir = tmp_path / "openscene-v1.1" / "sensor_blobs" / "test" / log_name / "CAM_F0"
+    cam_dir.mkdir(parents=True)
+    (cam_dir / "frame.jpg").write_bytes(b"jpg")
+
+    found = _find_extracted_sensor_root(tmp_path, [log_name])
+    assert found == tmp_path / "openscene-v1.1" / "sensor_blobs" / "test"
+    assert (found / log_name / "CAM_F0" / "frame.jpg").is_file()

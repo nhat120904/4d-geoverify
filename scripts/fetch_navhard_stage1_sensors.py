@@ -92,14 +92,30 @@ def _find_missing_by_log(
     return missing
 
 
-def _find_extracted_sensor_root(extract_dir: Path) -> Optional[Path]:
-    for candidate in (
+def _find_extracted_sensor_root(
+    extract_dir: Path,
+    matched_logs: Optional[Sequence[str]] = None,
+) -> Optional[Path]:
+    logs = list(matched_logs) if matched_logs else []
+    candidates = (
+        extract_dir / "openscene-v1.1" / "sensor_blobs" / "test",
+        extract_dir / "sensor_blobs" / "test",
         extract_dir / "openscene-v1.1" / "sensor_blobs",
         extract_dir / "sensor_blobs",
         extract_dir,
-    ):
+    )
+    for candidate in candidates:
+        if not candidate.is_dir():
+            continue
+        if logs and any((candidate / log).is_dir() for log in logs):
+            return candidate
+    if logs:
+        log_set = set(logs)
+        for p in extract_dir.rglob("*"):
+            if p.is_dir() and p.name in log_set:
+                return p.parent
+    for candidate in candidates:
         if candidate.is_dir() and any(p.is_dir() for p in candidate.iterdir()):
-            # Confirm either openscene-v1.1 isn't the only subdir
             if candidate == extract_dir and (extract_dir / "openscene-v1.1").is_dir():
                 continue
             return candidate
@@ -144,7 +160,7 @@ def _process_single_split(
             # Fallback to full extraction if wildcard pattern returned non-zero
             subprocess.check_call(["tar", "-xzf", str(tgz_path), "-C", str(extract_dir)])
 
-        src_root = _find_extracted_sensor_root(extract_dir)
+        src_root = _find_extracted_sensor_root(extract_dir, matched_logs)
         if src_root is None:
             raise RuntimeError(f"Could not locate extracted sensor_blobs directory inside {extract_dir}")
 
