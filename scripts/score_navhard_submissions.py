@@ -14,6 +14,8 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import numpy as np
+
 try:
     from navsim.common.dataclasses import Trajectory
     from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
@@ -22,6 +24,24 @@ except ImportError:
     TrajectorySampling = None
 
 VARIANTS = ["ltf_base", "ltf_vjepa2d", "ltf_static3d", "ltf_geoverify4d"]
+
+
+class _NumpyCompatUnpickler(pickle.Unpickler):
+    """Allow NumPy 1.x (navsim Py3.9 env) to load arrays pickled by NumPy 2.x (`numpy._core`)."""
+
+    def find_class(self, module: str, name: str) -> Any:
+        if module == "numpy._core" or module.startswith("numpy._core."):
+            try:
+                return super().find_class(module, name)
+            except ModuleNotFoundError:
+                module = module.replace("numpy._core", "numpy.core", 1)
+        return super().find_class(module, name)
+
+
+def load_poses_pickle(path: Path) -> dict:
+    """Load a `poses_*.pkl` file across NumPy 1.x and 2.x environments."""
+    with open(path, "rb") as f:
+        return _NumpyCompatUnpickler(f).load()
 
 
 def _to_finite_float(val: Any) -> Optional[float]:
@@ -91,8 +111,8 @@ def _wrap_submission(poses_dict: dict, variant_name: str, out_pkl: Path) -> None
     if Trajectory is None or TrajectorySampling is None:
         raise RuntimeError("score_navhard_submissions.py must be executed inside the micromamba 'navsim' env.")
     ts = TrajectorySampling(time_horizon=4, interval_length=0.5)
-    first_stage = {tok: Trajectory(p, ts) for tok, p in poses_dict["first_stage"].items()}
-    second_stage = {tok: Trajectory(p, ts) for tok, p in poses_dict["second_stage"].items()}
+    first_stage = {tok: Trajectory(np.asarray(p, dtype=np.float32), ts) for tok, p in poses_dict["first_stage"].items()}
+    second_stage = {tok: Trajectory(np.asarray(p, dtype=np.float32), ts) for tok, p in poses_dict["second_stage"].items()}
     sub = {
         "team_name": variant_name,
         "authors": "research",
@@ -128,8 +148,7 @@ def main() -> None:
         if not poses_p.exists():
             print(f"[skip] Missing {poses_p}")
             continue
-        with open(poses_p, "rb") as f:
-            poses_dict = pickle.load(f)
+        poses_dict = load_poses_pickle(poses_p)
 
         sub_p = (work_dir / f"submission_{variant}.pkl").resolve()
         _wrap_submission(poses_dict, variant, sub_p)

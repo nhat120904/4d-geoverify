@@ -23,7 +23,7 @@ from scripts.fetch_navhard_stage1_sensors import (
     camera_split_url,
     select_needed_camera_splits,
 )
-from scripts.score_navhard_submissions import parse_navsim_score_csv
+from scripts.score_navhard_submissions import load_poses_pickle, parse_navsim_score_csv
 
 
 @dataclass
@@ -201,3 +201,31 @@ def test_camera_split_url_maps_json_keys():
     )
     assert camera_split_url("openscene_sensor_test_29") == expected
     assert camera_split_url("openscene_sensor_test_camera_29") == expected
+
+
+def test_load_poses_pickle_cross_numpy_compat(tmp_path, monkeypatch):
+    import io
+    import pickle
+    import sys
+    import types
+
+    from scripts.score_navhard_submissions import _NumpyCompatUnpickler
+
+    arr = np.arange(24, dtype=np.float32).reshape(8, 3)
+    raw = pickle.dumps({"first_stage": {"t1": arr}, "second_stage": {"t2": arr}})
+    raw = raw.replace(b"numpy.core.", b"numpy._core.")
+    pkl_p = tmp_path / "poses_test.pkl"
+    pkl_p.write_bytes(raw)
+
+    # Real round-trip check
+    loaded = load_poses_pickle(pkl_p)
+    assert np.allclose(loaded["first_stage"]["t1"], arr)
+    assert np.allclose(loaded["second_stage"]["t2"], arr)
+
+    # Exercise the exact ModuleNotFoundError fallback branch (numpy._core.* -> numpy.core.*)
+    sentinel = object()
+    dummy_mod = types.ModuleType("numpy.core._compat_dummy")
+    dummy_mod.Sentinel = sentinel
+    monkeypatch.setitem(sys.modules, "numpy.core._compat_dummy", dummy_mod)
+    resolved = _NumpyCompatUnpickler(io.BytesIO(raw)).find_class("numpy._core._compat_dummy", "Sentinel")
+    assert resolved is sentinel
