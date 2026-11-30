@@ -132,7 +132,7 @@ def test_rerank_navhard_script_mock(tmp_path):
         ]
     )
 
-    for variant in ("ltf_base", "ltf_vjepa2d", "ltf_static3d", "ltf_geoverify4d"):
+    for variant in ("ltf_base", "ltf_vjepa2d", "ltf_static3d", "ltf_geoverify4d_dec", "ltf_geoverify4d"):
         p = out_dir2 / f"poses_{variant}.pkl"
         assert p.exists()
         with open(p, "rb") as f:

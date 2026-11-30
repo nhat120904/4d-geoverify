@@ -23,7 +23,7 @@ except ImportError:
     Trajectory = None
     TrajectorySampling = None
 
-VARIANTS = ["ltf_base", "ltf_vjepa2d", "ltf_static3d", "ltf_geoverify4d"]
+VARIANTS = ["ltf_base", "ltf_vjepa2d", "ltf_static3d", "ltf_geoverify4d_dec", "ltf_geoverify4d"]
 
 _WORKER_STATE: Dict[str, Any] = {}
 

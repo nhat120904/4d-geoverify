@@ -9,6 +9,7 @@ import torch
 from geoverify4d.config import BEVConfig, GeoVerifyConfig
 from geoverify4d.data.counterfactuals import generate_counterfactual_negatives
 from geoverify4d.data.synthetic import SyntheticDynamicTrafficDataset
+from geoverify4d.geometry.advection import advect_4d_bev_from_history
 from geoverify4d.geometry.lifting import (
     calibrate_depth_from_ground_plane,
     check_obb_collision_sat,
@@ -249,3 +250,53 @@ def test_select_safety_gated_trajectory_protects_safe_base_and_allows_safe_overr
     )
     assert best_idx.tolist() == [0, 1]
     assert triggered.tolist() == [False, True]
+
+
+def _paint_box_bev(obs: np.ndarray, bev_cfg: BEVConfig, cx: float, cy: float, lx: float = 4.0, ly: float = 2.0) -> None:
+    ix0 = max(0, int((cx - 0.5 * lx - bev_cfg.x_min) / bev_cfg.resolution))
+    ix1 = min(bev_cfg.nx, int((cx + 0.5 * lx - bev_cfg.x_min) / bev_cfg.resolution) + 1)
+    iy0 = max(0, int((cy - 0.5 * ly - bev_cfg.y_min) / bev_cfg.resolution))
+    iy1 = min(bev_cfg.ny, int((cy + 0.5 * ly - bev_cfg.y_min) / bev_cfg.resolution) + 1)
+    obs[ix0:ix1, iy0:iy1] = 0.9
+
+
+def test_advect_4d_bev_moving_lead_static_wall_and_crossing():
+    bev_cfg = BEVConfig()
+    # 1. Moving lead car (10 m/s ahead of ego driving 10 m/s -> constant 14m relative distance)
+    bev_hist = np.zeros((3, 2, bev_cfg.nx, bev_cfg.ny), dtype=np.float32)
+    bev_hist[:, 1, 15:65, 32:48] = 0.9  # Road corridor
+    for k in range(3):
+        _paint_box_bev(bev_hist[k, 0], bev_cfg, cx=14.0, cy=0.0)
+        # Also place a stationary parked car (world x=26m -> ego frame 26, 21, 16)
+        _paint_box_bev(bev_hist[k, 0], bev_cfg, cx=26.0 - 5.0 * k, cy=5.0)
+
+    ego_kin = np.tile(np.array([[10.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32), (4, 1))
+    probs_adv, info = advect_4d_bev_from_history(bev_hist, ego_kin, bev_cfg, horizon=8, dt=0.5)
+    assert info["num_dynamic"] == 1
+    vx, vy = info["velocities_mps"][0]
+    assert abs(vx - 10.0) <= 1.0 and abs(vy) <= 1.0
+
+    # At h=2 (t=1.0s), moving lead car at x=14m must clear 14m and appear at x=24m
+    ix_14 = int((14.0 - bev_cfg.x_min) / bev_cfg.resolution)
+    ix_24 = int((24.0 - bev_cfg.x_min) / bev_cfg.resolution)
+    iy_0 = int((0.0 - bev_cfg.y_min) / bev_cfg.resolution)
+    assert probs_adv[1, 0, ix_14, iy_0] == 0.0
+    assert probs_adv[1, 0, ix_24, iy_0] > 0.8
+
+    # Stationary parked car at t=0 (cx=16.0, cy=5.0) stays crisp at cx=16.0, cy=5.0 across all steps
+    ix_park = int((16.0 - bev_cfg.x_min) / bev_cfg.resolution)
+    iy_park = int((5.0 - bev_cfg.y_min) / bev_cfg.resolution)
+    assert (probs_adv[:, 0, ix_park, iy_park] > 0.8).all()
+    assert (probs_adv[:, 1, 40, iy_0] > 0.8).all()
+
+    # 2. Crossing vehicle moving laterally vy = -6.0 m/s across road ahead of stopped ego
+    bev_cross = np.zeros((3, 2, bev_cfg.nx, bev_cfg.ny), dtype=np.float32)
+    bev_cross[:, 1, 15:65, 20:60] = 0.9  # Road support
+    for k, cy in enumerate((9.0, 6.0, 3.0)):
+        _paint_box_bev(bev_cross[k, 0], bev_cfg, cx=15.0, cy=cy, lx=2.0, ly=3.5)
+    ego_stop = np.zeros((4, 5), dtype=np.float32)
+    probs_cross, info_cross = advect_4d_bev_from_history(bev_cross, ego_stop, bev_cfg, horizon=8, dt=0.5)
+    assert info_cross["num_dynamic"] == 1
+    ix_15 = int((15.0 - bev_cfg.x_min) / bev_cfg.resolution)
+    # At h=1 (t=0.5s), crossing vehicle moves from y=3.0 -> y=0.0!
+    assert probs_cross[0, 0, ix_15, iy_0] > 0.8

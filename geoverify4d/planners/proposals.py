@@ -203,8 +203,8 @@ def generate_local_corridor_around_base(
     u = torch.linspace(1.0 / H, 1.0, H, device=device, dtype=dtype).view(1, 1, H)
     s_u = 10.0 * u.pow(3) - 15.0 * u.pow(4) + 6.0 * u.pow(5)
 
-    # Smooth longitudinal speed scales x safe lateral S-curve shifts + exact base = 33 modes
-    speed_scales = (0.05, 0.30, 0.55, 0.80, 1.00, 1.15)
+    # Smooth longitudinal speed scales (<= 1.0 to avoid out-of-grid exploitation) x safe lateral S-curves + exact base = 33 modes
+    speed_scales = (0.00, 0.20, 0.40, 0.60, 0.80, 1.00)
     lat_shifts = (-1.8, -1.0, 0.0, 1.0, 1.8)
     grid_pairs = [
         (sc, lat)
@@ -212,7 +212,7 @@ def generate_local_corridor_around_base(
         for lat in lat_shifts
         if not (abs(sc - 1.0) < 1e-4 and abs(lat) < 1e-4)
     ]
-    extra_pairs = [(0.15, 0.0), (1.00, -0.5), (1.00, 0.5)]
+    extra_pairs = [(0.10, 0.0), (1.00, -0.5), (1.00, 0.5)]
     all_pairs = grid_pairs + extra_pairs  # 29 + 3 = 32 modified modes
 
     base_xy = base_traj[:, :, :2]  # (B, H, 2)
