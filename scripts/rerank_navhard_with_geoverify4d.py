@@ -47,9 +47,14 @@ def main() -> None:
     parser.add_argument("--manifest", type=str, default="outputs/navhard/navhard_manifest.pt")
     parser.add_argument("--output-dir", type=str, default="outputs/navhard")
     parser.add_argument("--prior-sigma", type=float, default=2.5)
+    parser.add_argument("--resume-every", type=int, default=500)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--use-mock-encoders", action="store_true")
     args = parser.parse_args()
+
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    partial_p = out_dir / "_rerank_partial.pkl"
 
     device = resolve_device(args.device)
     cfg = GeoVerifyConfig.from_yaml(args.config)
@@ -84,10 +89,24 @@ def main() -> None:
     poses_by_variant: Dict[str, Dict[str, Dict[str, np.ndarray]]] = {
         v_name: {"first_stage": {}, "second_stage": {}} for v_name, _, _ in VARIANTS
     }
+    if partial_p.is_file():
+        with open(partial_p, "rb") as f:
+            loaded = pickle.load(f)
+        for v_name, _, _ in VARIANTS:
+            if v_name in loaded:
+                for st in ("first_stage", "second_stage"):
+                    poses_by_variant[v_name][st].update(loaded[v_name].get(st, {}))
+        resumed = len(poses_by_variant[VARIANTS[-1][0]]["first_stage"]) + len(
+            poses_by_variant[VARIANTS[-1][0]]["second_stage"]
+        )
+        print(f"[phase2] Resuming from {partial_p} ({resumed}/{len(manifest)} tokens done)")
 
+    processed_since_save = 0
     for item in tqdm(manifest, desc="4D-GeoVerify Rerank"):
         tok = item["token"]
         stage = item["stage"]
+        if all(tok in poses_by_variant[v_name][stage] for v_name, _, _ in VARIANTS):
+            continue
         ltf_poses = torch.as_tensor(item["ltf_poses"], dtype=torch.float32, device=device)  # (H, 3)
         ego_kin = torch.as_tensor(item["ego_kin"], dtype=torch.float32, device=device).unsqueeze(0)
         command = torch.tensor([int(item["command"])], dtype=torch.long, device=device)
@@ -148,13 +167,21 @@ def main() -> None:
                 best = int(v_out["total_scores"][0].argmax().item())
                 poses_by_variant[v_name][stage][tok] = proposals[0, best].cpu().numpy().astype(np.float32)
 
-    out_dir = Path(args.output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+        processed_since_save += 1
+        if args.resume_every > 0 and processed_since_save >= args.resume_every:
+            tmp_partial = partial_p.with_suffix(".pkl.tmp")
+            with open(tmp_partial, "wb") as f:
+                pickle.dump(poses_by_variant, f)
+            tmp_partial.replace(partial_p)
+            processed_since_save = 0
+
     for v_name, _, _ in VARIANTS:
         out_p = out_dir / f"poses_{v_name}.pkl"
         with open(out_p, "wb") as f:
             pickle.dump(poses_by_variant[v_name], f)
         print(f"[phase2] Saved {out_p}")
+    if partial_p.exists():
+        partial_p.unlink()
 
 
 if __name__ == "__main__":

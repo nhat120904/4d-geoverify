@@ -21,7 +21,7 @@ PERSIST_ARCHIVES_DIR="${PERSIST_ARCHIVES_DIR:-${DEFAULT_PERSIST}}"
 
 mkdir -p "${NAVSIM_WORKSPACE}" "${DATASET_DIR}" "${EXP_DIR}" "${REPO_ROOT}/checkpoints" "${PERSIST_ARCHIVES_DIR}"
 
-echo "=== [1/5] Installing micromamba & isolated Python 3.9 'navsim' env ==="
+echo "=== [1/6] Installing micromamba & isolated Python 3.9 'navsim' env ==="
 if [ ! -x "${MAMBA_BIN}" ]; then
   mkdir -p "${MAMBA_ROOT}/bin"
   curl -Ls https://micro.mamba.pm/api/micromamba/linux-64/latest | tar -xvj -C "${MAMBA_ROOT}" bin/micromamba
@@ -32,7 +32,7 @@ if [ ! -d "${MAMBA_ROOT}/envs/navsim" ]; then
   "${MAMBA_BIN}" create -y -n navsim -c conda-forge python=3.9 pip=23.3.1 git
 fi
 
-echo "=== [2/5] Cloning & installing autonomousvision/navsim ==="
+echo "=== [2/6] Cloning & installing autonomousvision/navsim ==="
 if [ ! -d "${NAVSIM_DIR}/.git" ]; then
   git clone https://github.com/autonomousvision/navsim.git "${NAVSIM_DIR}"
 fi
@@ -40,10 +40,12 @@ fi
 "${MAMBA_BIN}" run -n navsim pip install -q -r "${NAVSIM_DIR}/requirements.txt"
 "${MAMBA_BIN}" run -n navsim pip install -q -e "${NAVSIM_DIR}" huggingface_hub
 
-echo "=== [3/5] Downloading/Restoring nuPlan Maps (~1.5 GB) via ${PERSIST_ARCHIVES_DIR} ==="
+echo "=== [3/6] Downloading/Restoring nuPlan Maps (~1.5 GB) via ${PERSIST_ARCHIVES_DIR} ==="
 MAPS_ZIP="${PERSIST_ARCHIVES_DIR}/nuplan-maps-v1.1.zip"
 if [ ! -f "${MAPS_ZIP}" ]; then
   wget -c -O "${MAPS_ZIP}" "https://motional-nuplan.s3-ap-northeast-1.amazonaws.com/public/nuplan-v1.1/nuplan-maps-v1.1.zip"
+else
+  echo "[drive-hit] Reusing persisted ${MAPS_ZIP}"
 fi
 if [ ! -d "${DATASET_DIR}/maps" ]; then
   mkdir -p "${DATASET_DIR}/_tmp_maps"
@@ -54,7 +56,7 @@ else
   echo "[skip] Maps already extracted at ${DATASET_DIR}/maps"
 fi
 
-echo "=== [4/5] Downloading/Restoring navhard_two_stage (~39 GB) via ${PERSIST_ARCHIVES_DIR} ==="
+echo "=== [4/6] Downloading/Restoring navhard_two_stage Stage-2 (~39 GB) via ${PERSIST_ARCHIVES_DIR} ==="
 NAVHARD_DIR="${DATASET_DIR}/navhard_two_stage"
 mkdir -p "${NAVHARD_DIR}"
 for fname in \
@@ -78,19 +80,51 @@ if [ ! -d "${NAVHARD_DIR}/synthetic_scene_pickles" ] || [ ! -d "${NAVHARD_DIR}/s
     tar -xzf "${PERSIST_ARCHIVES_DIR}/${fname}" -C "${NAVHARD_DIR}"
   done
 else
-  echo "[skip] navhard_two_stage already extracted at ${NAVHARD_DIR}"
+  echo "[skip] navhard_two_stage Stage-2 already extracted at ${NAVHARD_DIR}"
 fi
 
-# Ensure navsim_logs/test and sensor_blobs/test resolve cleanly if openscene test split isn't separately downloaded
-mkdir -p "${DATASET_DIR}/navsim_logs" "${DATASET_DIR}/sensor_blobs"
-if [ -d "${NAVHARD_DIR}/openscene_meta_datas" ] && [ ! -e "${DATASET_DIR}/navsim_logs/test" ]; then
-  ln -sfn "${NAVHARD_DIR}/openscene_meta_datas" "${DATASET_DIR}/navsim_logs/test"
-fi
-if [ -d "${NAVHARD_DIR}/sensor_blobs" ] && [ ! -e "${DATASET_DIR}/sensor_blobs/test" ]; then
-  ln -sfn "${NAVHARD_DIR}/sensor_blobs" "${DATASET_DIR}/sensor_blobs/test"
+echo "=== [5/6] Downloading/Restoring Stage-1 navsim_logs/test (476 MB) & front cameras (~1.1 GB) ==="
+META_TEST_TGZ="${PERSIST_ARCHIVES_DIR}/openscene_metadata_test.tgz"
+if [ ! -f "${META_TEST_TGZ}" ]; then
+  wget -c -O "${META_TEST_TGZ}" "https://huggingface.co/datasets/OpenDriveLab/OpenScene/resolve/main/openscene-v1.1/openscene_metadata_test.tgz"
+else
+  echo "[drive-hit] Reusing persisted ${META_TEST_TGZ}"
 fi
 
-echo "=== [5/5] Downloading official Latent TransFuser (LTF, camera-only) checkpoint ==="
+# Remove any stale symlink left by previous runs
+if [ -L "${DATASET_DIR}/navsim_logs/test" ]; then
+  rm -f "${DATASET_DIR}/navsim_logs/test"
+fi
+if [ -L "${DATASET_DIR}/sensor_blobs/test" ]; then
+  rm -f "${DATASET_DIR}/sensor_blobs/test"
+fi
+mkdir -p "${DATASET_DIR}/navsim_logs/test" "${DATASET_DIR}/sensor_blobs/test"
+
+if [ -z "$(find "${DATASET_DIR}/navsim_logs/test" -maxdepth 1 -name '*.pkl' -print -quit 2>/dev/null)" ]; then
+  TMP_META="${DATASET_DIR}/_tmp_meta_test"
+  rm -rf "${TMP_META}" && mkdir -p "${TMP_META}"
+  echo "Extracting openscene_metadata_test.tgz -> ${DATASET_DIR}/navsim_logs/test ..."
+  tar -xzf "${META_TEST_TGZ}" -C "${TMP_META}"
+  if [ -d "${TMP_META}/openscene-v1.1/meta_datas" ]; then
+    mv "${TMP_META}/openscene-v1.1/meta_datas/"*.pkl "${DATASET_DIR}/navsim_logs/test/"
+  elif [ -d "${TMP_META}/meta_datas" ]; then
+    mv "${TMP_META}/meta_datas/"*.pkl "${DATASET_DIR}/navsim_logs/test/"
+  else
+    find "${TMP_META}" -name '*.pkl' -exec mv -t "${DATASET_DIR}/navsim_logs/test/" {} +
+  fi
+  rm -rf "${TMP_META}"
+else
+  echo "[skip] navsim_logs/test already extracted at ${DATASET_DIR}/navsim_logs/test"
+fi
+
+"${MAMBA_BIN}" run -n navsim python "${REPO_ROOT}/scripts/fetch_navhard_stage1_sensors.py" \
+  --dataset-dir "${DATASET_DIR}" \
+  --devkit-root "${NAVSIM_DIR}" \
+  --persist-archive "${PERSIST_ARCHIVES_DIR}/navhard_stage1_front_cameras.tar.gz" \
+  --split navhard_two_stage \
+  --workers 3
+
+echo "=== [6/6] Downloading official Latent TransFuser (LTF, camera-only) checkpoint ==="
 if [ ! -f "${REPO_ROOT}/checkpoints/ltf_seed_0.ckpt" ]; then
   "${MAMBA_BIN}" run -n navsim python -c "
 from huggingface_hub import hf_hub_download

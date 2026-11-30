@@ -3,23 +3,93 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import glob
 import json
+import math
 import os
 import pickle
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List
+from typing import Any, Dict, List, Optional
 
-import pandas as pd
-from navsim.common.dataclasses import Trajectory
-from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
+try:
+    from navsim.common.dataclasses import Trajectory
+    from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
+except ImportError:
+    Trajectory = None
+    TrajectorySampling = None
 
 VARIANTS = ["ltf_base", "ltf_vjepa2d", "ltf_static3d", "ltf_geoverify4d"]
 
 
+def _to_finite_float(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    if isinstance(val, str) and not val.strip():
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return None if math.isnan(f) or math.isinf(f) else f
+
+
+def parse_navsim_score_rows(rows: List[Dict[str, Any]], variant: str) -> Dict[str, object]:
+    """Parse official NAVSIM v2 summary rows (`extended_pdm_score_*`) or fallback to numeric means."""
+    result: Dict[str, object] = {"variant": variant}
+    if not rows:
+        return result
+
+    by_token = {str(r.get("token", "")): r for r in rows if r.get("token") is not None}
+    if "extended_pdm_score_combined" in by_token:
+        comb_row = by_token["extended_pdm_score_combined"]
+        for col, raw in comb_row.items():
+            if not col or col in {"token", "valid"}:
+                continue
+            val = _to_finite_float(raw)
+            if val is not None:
+                result[col] = val
+        if "score" in result:
+            result["epdms"] = result["score"]
+        st1 = by_token.get("extended_pdm_score_stage_one")
+        if st1 is not None:
+            v1 = _to_finite_float(st1.get("score"))
+            if v1 is not None:
+                result["epdms_stage1"] = v1
+        st2 = by_token.get("extended_pdm_score_stage_two")
+        if st2 is not None:
+            v2 = _to_finite_float(st2.get("score"))
+            if v2 is not None:
+                result["epdms_stage2"] = v2
+        return result
+
+    sums: Dict[str, float] = {}
+    counts: Dict[str, int] = {}
+    for r in rows:
+        for col, raw in r.items():
+            if not col or col in {"token", "valid"}:
+                continue
+            val = _to_finite_float(raw)
+            if val is not None:
+                sums[col] = sums.get(col, 0.0) + val
+                counts[col] = counts.get(col, 0) + 1
+    for col, total in sums.items():
+        result[col] = total / counts[col]
+    return result
+
+
+def parse_navsim_score_csv(csv_path: Path, variant: str) -> Dict[str, object]:
+    """Read a NAVSIM `run_pdm_score_from_submission.py` CSV file and summarize its scores."""
+    with open(csv_path, "r", encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    return parse_navsim_score_rows(rows, variant)
+
+
 def _wrap_submission(poses_dict: dict, variant_name: str, out_pkl: Path) -> None:
+    if Trajectory is None or TrajectorySampling is None:
+        raise RuntimeError("score_navhard_submissions.py must be executed inside the micromamba 'navsim' env.")
     ts = TrajectorySampling(time_horizon=4, interval_length=0.5)
     first_stage = {tok: Trajectory(p, ts) for tok, p in poses_dict["first_stage"].items()}
     second_stage = {tok: Trajectory(p, ts) for tok, p in poses_dict["second_stage"].items()}
@@ -80,31 +150,33 @@ def main() -> None:
 
         csv_candidates = sorted(glob.glob(str(exp_root / exp_name / "**" / "*.csv"), recursive=True))
         if csv_candidates:
-            df = pd.read_csv(csv_candidates[-1])
-            row = {"variant": variant}
-            for col in df.columns:
-                if pd.api.types.is_numeric_dtype(df[col]):
-                    row[col] = float(df[col].mean())
-            summary_rows.append(row)
+            summary_rows.append(parse_navsim_score_csv(Path(csv_candidates[-1]), variant))
 
     if summary_rows:
-        cols = [
-            c
-            for c in [
-                "variant",
-                "score",
-                "epdms",
-                "no_at_fault_collisions",
-                "drivable_area_compliance",
-                "time_to_collision_within_bound",
-                "ego_progress",
-                "driving_direction_compliance",
-                "lane_keeping",
-                "history_comfort",
-                "extended_comfort",
-            ]
-            if any(c in r for r in summary_rows)
+        preferred_cols = [
+            "variant",
+            "epdms",
+            "epdms_stage1",
+            "epdms_stage2",
+            "score",
+            "no_at_fault_collisions_stage_one",
+            "no_at_fault_collisions_stage_two",
+            "drivable_area_compliance_stage_one",
+            "drivable_area_compliance_stage_two",
+            "time_to_collision_within_bound_stage_one",
+            "time_to_collision_within_bound_stage_two",
+            "ego_progress_stage_one",
+            "ego_progress_stage_two",
+            "no_at_fault_collisions",
+            "drivable_area_compliance",
+            "time_to_collision_within_bound",
+            "ego_progress",
+            "driving_direction_compliance",
+            "lane_keeping",
+            "history_comfort",
+            "extended_comfort",
         ]
+        cols = [c for c in preferred_cols if any(c in r for r in summary_rows)]
         lines = [
             "| " + " | ".join(cols) + " |",
             "| " + " | ".join(["---"] + ["---:" for _ in cols[1:]]) + " |",

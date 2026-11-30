@@ -58,14 +58,20 @@ def main() -> None:
     parser.add_argument("--ltf-checkpoint", type=str, default="checkpoints/ltf_seed_0.ckpt")
     parser.add_argument("--split", type=str, default="navhard_two_stage")
     parser.add_argument("--output-dir", type=str, default="outputs/navhard")
+    parser.add_argument("--fallback-frames-dir", type=str, default=None)
     parser.add_argument("--max-tokens", type=int, default=None)
     args = parser.parse_args()
 
     devkit_root = Path(os.environ["NAVSIM_DEVKIT_ROOT"])
     data_root = Path(os.environ["OPENSCENE_DATA_ROOT"])
     out_dir = Path(args.output_dir)
-    frames_dir = out_dir / "frames"
-    frames_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if args.fallback_frames_dir:
+        fallback_frames_dir = Path(args.fallback_frames_dir)
+    elif Path("/content/navsim_workspace").exists():
+        fallback_frames_dir = Path("/content/navsim_workspace/tmp_frames")
+    else:
+        fallback_frames_dir = out_dir / "frames"
 
     cfg_dir = str(devkit_root / "navsim" / "planning" / "script" / "config" / "pdm_scoring")
     with initialize_config_dir(version_base=None, config_dir=cfg_dir):
@@ -96,19 +102,20 @@ def main() -> None:
 
     data_path = Path(cfg.navsim_log_path)
     if not data_path.exists():
-        alt_logs = data_root / "navhard_two_stage" / "openscene_meta_datas"
+        alt_logs = data_root / "navsim_logs" / "test"
         if alt_logs.exists():
             data_path = alt_logs
     orig_sensor_path = Path(cfg.original_sensor_path)
     if not orig_sensor_path.exists():
-        alt_sens = data_root / "navhard_two_stage" / "sensor_blobs"
+        alt_sens = data_root / "sensor_blobs" / "test"
         if alt_sens.exists():
             orig_sensor_path = alt_sens
+    synth_sensor_path = Path(cfg.synthetic_sensor_path)
 
     loader = SceneLoader(
         data_path=data_path,
         scene_filter=scene_filter,
-        synthetic_sensor_path=Path(cfg.synthetic_sensor_path),
+        synthetic_sensor_path=synth_sensor_path,
         original_sensor_path=orig_sensor_path,
         synthetic_scenes_path=Path(cfg.synthetic_scenes_path),
         sensor_config=sensor_cfg,
@@ -136,9 +143,9 @@ def main() -> None:
     second_stage_preds: Dict[str, Trajectory] = {}
     manifest: List[dict] = []
 
-    for stage_name, tokens, pred_dict in [
-        ("first_stage", stage1_tokens, first_stage_preds),
-        ("second_stage", stage2_tokens, second_stage_preds),
+    for stage_name, stage_sensor_root, tokens, pred_dict in [
+        ("first_stage", orig_sensor_path, stage1_tokens, first_stage_preds),
+        ("second_stage", synth_sensor_path, stage2_tokens, second_stage_preds),
     ]:
         for tok in tqdm(tokens, desc=f"LTF+{stage_name}"):
             agent_input = loader.get_agent_input_from_token(tok)
@@ -146,17 +153,22 @@ def main() -> None:
             poses = np.asarray(traj.poses, dtype=np.float32)
             pred_dict[tok] = Trajectory(poses, ts)
 
-            tok_dir = frames_dir / tok
-            tok_dir.mkdir(parents=True, exist_ok=True)
             cam_paths = {}
             Ks, T_c2es = [], []
             for ch_attr in ("cam_l0", "cam_f0", "cam_r0"):
                 ch_paths = []
                 for t_idx, cam_frame in enumerate(agent_input.cameras[-4:]):
                     cam_obj = getattr(cam_frame, ch_attr)
-                    img_p = tok_dir / f"{ch_attr}_{t_idx}.jpg"
-                    if not img_p.exists():
-                        Image.fromarray(cam_obj.image).convert("RGB").save(img_p, quality=92)
+                    rel_cam_p = getattr(cam_obj, "camera_path", None)
+                    direct_p = (stage_sensor_root / rel_cam_p) if rel_cam_p else None
+                    if direct_p is not None and direct_p.is_file():
+                        img_p = direct_p.resolve()
+                    else:
+                        tok_dir = fallback_frames_dir / tok
+                        tok_dir.mkdir(parents=True, exist_ok=True)
+                        img_p = tok_dir / f"{ch_attr}_{t_idx}.jpg"
+                        if not img_p.exists():
+                            Image.fromarray(cam_obj.image).convert("RGB").save(img_p, quality=92)
                     ch_paths.append(str(img_p))
                     if t_idx == 3:
                         Ks.append(np.asarray(cam_obj.intrinsics, dtype=np.float32))

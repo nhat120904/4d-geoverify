@@ -18,6 +18,8 @@ from geoverify4d.planners.proposals import (
     build_kmeans_vocabulary,
 )
 from scripts.calibrate_navsim import calibrate_three_lambdas
+from scripts.fetch_navhard_stage1_sensors import select_needed_camera_splits
+from scripts.score_navhard_submissions import parse_navsim_score_csv
 
 
 @dataclass
@@ -142,3 +144,36 @@ def test_calibrate_three_lambdas():
     l_obs, l_road, l_sem = calibrate_three_lambdas(base, e_obs, e_road, d_sem, epdms, steps=200)
     assert l_obs > l_road > 0.0
     assert l_sem > 0.0
+
+
+def test_parse_navsim_score_csv_reads_official_summary_rows(tmp_path):
+    csv_p = tmp_path / "navhard.csv"
+    csv_p.write_text(
+        ",token,valid,score,no_at_fault_collisions_stage_one,no_at_fault_collisions_stage_two\n"
+        "0,tok_scene_1,True,0.10,0.20,\n"
+        "1,extended_pdm_score_stage_one,True,0.42,0.90,\n"
+        "2,extended_pdm_score_stage_two,True,0.55,,0.95\n"
+        "3,extended_pdm_score_combined,True,0.28,0.90,0.95\n",
+        encoding="utf-8",
+    )
+    row = parse_navsim_score_csv(csv_p, "ltf_geoverify4d")
+    assert row["variant"] == "ltf_geoverify4d"
+    assert np.isclose(row["epdms"], 0.28)
+    assert np.isclose(row["epdms_stage1"], 0.42)
+    assert np.isclose(row["epdms_stage2"], 0.55)
+    assert np.isclose(row["no_at_fault_collisions_stage_one"], 0.90)
+    assert np.isclose(row["no_at_fault_collisions_stage_two"], 0.95)
+
+
+def test_select_needed_camera_splits_maps_missing_logs():
+    split_map = {
+        "openscene_sensor_test_10": ["log_a", "log_b"],
+        "openscene_sensor_test_2": ["log_c", "log_d"],
+        "openscene_sensor_test_0": ["log_e"],
+    }
+    selected = select_needed_camera_splits(["log_c", "log_a"], split_map)
+    assert selected == [
+        ("openscene_sensor_test_2", ["log_c"]),
+        ("openscene_sensor_test_10", ["log_a"]),
+    ]
+    assert select_needed_camera_splits([], split_map) == []
