@@ -16,8 +16,16 @@ from geoverify4d.geometry.lifting import (
     lift_multiview_depth_to_ego_points,
     splat_points_to_height_stratified_bev,
 )
-from geoverify4d.models.forecaster_4d import GeoForecaster4D, compute_4d_geo_loss
-from geoverify4d.models.verifier import GeoEnergyVerifier4D, compute_verifier_loss
+from geoverify4d.models.forecaster_4d import (
+    GeoForecaster4D,
+    anchor_4d_probs_with_t0,
+    compute_4d_geo_loss,
+)
+from geoverify4d.models.verifier import (
+    GeoEnergyVerifier4D,
+    compute_verifier_loss,
+    select_safety_gated_trajectory,
+)
 from geoverify4d.planners.proposals import (
     BaseImitationScorer,
     KinematicLatticeProposalGenerator,
@@ -198,3 +206,46 @@ def test_forecaster_verifier_gradients_and_modes():
             + sum(p.numel() for p in verifier.parameters())
         ) / 1e6
         assert 0.5 <= n_params_m <= 12.0
+
+
+def test_anchor_4d_probs_with_t0_preserves_visible_road_and_denoises():
+    B, H, Nx, Ny = 1, 8, 80, 80
+    probs_4d = torch.zeros(B, H, 2, Nx, Ny)
+    # Simulate domain shift: forecaster underpredicts visible road (0.05) and adds low background haze (0.10)
+    probs_4d[:, :, 0] = 0.10
+    probs_4d[:, :, 1] = 0.05
+    # Dynamic obstacle predicted at future step t=6
+    probs_4d[:, 6, 0, 45, 40] = 0.90
+
+    bev_t0 = torch.zeros(B, 2, Nx, Ny)
+    bev_t0[:, 1, 20:50, 35:45] = 0.92  # Observed drivable ground at t=0
+    bev_t0[:, 0, 25, 40] = 0.85  # Near-field obstacle observed at t=0
+
+    vis_t0 = torch.zeros(B, 1, Nx, Ny)
+    vis_t0[:, 0, 20:50, 35:45] = 1.0  # Camera visible road
+
+    fused = anchor_4d_probs_with_t0(probs_4d, bev_t0, vis_t0, obs_noise_floor=0.15)
+    assert fused.shape == probs_4d.shape
+    # Visible road restored from bev_t0 across future steps
+    assert (fused[:, :, 1, 30, 40] > 0.90).all()
+    # Low 0.10 haze completely suppressed on empty road
+    assert fused[:, 2, 0, 30, 40].item() == 0.0
+    # Near-field static obstacle preserved at t=0, dynamic future obstacle captured at t=6
+    assert fused[:, 0, 0, 25, 40].item() > 0.75
+    assert fused[:, 6, 0, 45, 40].item() > 0.70
+
+
+def test_select_safety_gated_trajectory_protects_safe_base_and_allows_safe_override():
+    # Sample 0: base is safe (e_obs=0.05 < 0.20) -> MUST keep index 0 even if cand 1 scores higher
+    # Sample 1: base collides (e_obs=0.60); cand 1 reduces obs safely (e_obs=0.05, +0.02 road);
+    #           cand 2 reduces obs safely too (e_obs=0.02) but goes off-road (+0.60 road > 0.25) -> pick cand 1
+    v_out = {
+        "total_scores": torch.tensor([[0.0, 0.5, 0.2], [-1.0, -0.3, -0.1]]),
+        "e_obs": torch.tensor([[0.05, 0.01, 0.02], [0.60, 0.05, 0.02]]),
+        "e_road": torch.tensor([[0.10, 0.10, 0.10], [0.10, 0.12, 0.70]]),
+    }
+    best_idx, triggered = select_safety_gated_trajectory(
+        v_out, trigger_obs_thresh=0.20, min_obs_reduction=0.10, max_road_increase=0.25
+    )
+    assert best_idx.tolist() == [0, 1]
+    assert triggered.tolist() == [False, True]

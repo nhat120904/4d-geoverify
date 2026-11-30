@@ -203,42 +203,58 @@ def generate_local_corridor_around_base(
     u = torch.linspace(1.0 / H, 1.0, H, device=device, dtype=dtype).view(1, 1, H)
     s_u = 10.0 * u.pow(3) - 15.0 * u.pow(4) + 6.0 * u.pow(5)
 
-    # Smooth longitudinal speed scales x lateral S-curve shifts (4 x 8 = 32 modes) + exact base = 33
-    speed_scales = torch.tensor([0.35, 0.65, 1.0, 1.15], device=device, dtype=dtype)
-    lat_shifts = torch.tensor([-3.8, -2.6, -1.6, -0.8, 0.0, 0.8, 1.6, 2.6, 3.8], device=device, dtype=dtype)
+    # Smooth longitudinal speed scales x safe lateral S-curve shifts + exact base = 33 modes
+    speed_scales = (0.05, 0.30, 0.55, 0.80, 1.00, 1.15)
+    lat_shifts = (-1.8, -1.0, 0.0, 1.0, 1.8)
+    grid_pairs = [
+        (sc, lat)
+        for sc in speed_scales
+        for lat in lat_shifts
+        if not (abs(sc - 1.0) < 1e-4 and abs(lat) < 1e-4)
+    ]
+    extra_pairs = [(0.15, 0.0), (1.00, -0.5), (1.00, 0.5)]
+    all_pairs = grid_pairs + extra_pairs  # 29 + 3 = 32 modified modes
 
     base_xy = base_traj[:, :, :2]  # (B, H, 2)
     base_yaw = base_traj[:, :, 2]  # (B, H)
     # Normal vector perpendicular to local heading at each waypoint
-    nx = -torch.sin(base_yaw)
-    ny = torch.cos(base_yaw)
+    cos_b = torch.cos(base_yaw)
+    sin_b = torch.sin(base_yaw)
+    nx = -sin_b
+    ny = cos_b
 
     modes = [base_traj.unsqueeze(1)]
-    for sc in speed_scales:
-        for lat in lat_shifts:
-            if abs(float(sc.item()) - 1.0) < 1e-4 and abs(float(lat.item())) < 1e-4:
-                continue
-            scaled_xy = base_xy * sc
-            offset = (lat * s_u).squeeze(0).squeeze(0).view(1, H)  # (1, H)
-            px = scaled_xy[..., 0] + offset * nx
-            py = scaled_xy[..., 1] + offset * ny
-            mod_xy = torch.stack([px, py], dim=-1)
-            # Recompute smooth heading along modified path
-            diffs = torch.zeros_like(mod_xy)
-            diffs[:, 0] = mod_xy[:, 1] - mod_xy[:, 0] if H > 1 else mod_xy[:, 0]
-            if H > 1:
-                diffs[:, 1:] = mod_xy[:, 1:] - mod_xy[:, :-1]
-            spd = torch.norm(diffs, dim=-1)
-            new_yaw = torch.where(
-                spd > 0.15,
-                torch.atan2(diffs[..., 1], diffs[..., 0]),
-                base_yaw,
-            )
-            modes.append(torch.stack([px, py, new_yaw], dim=-1).unsqueeze(1))
+    tie_breaks = [0.0]
+    for sc, lat in all_pairs[:32]:
+        scaled_xy = base_xy * sc
+        offset = (lat * s_u).squeeze(0).squeeze(0).view(1, H)  # (1, H)
+        px = scaled_xy[..., 0] + offset * nx
+        py = scaled_xy[..., 1] + offset * ny
+        mod_xy = torch.stack([px, py], dim=-1)
+        # Recompute smooth heading along modified path
+        diffs = torch.zeros_like(mod_xy)
+        diffs[:, 0] = mod_xy[:, 1] - mod_xy[:, 0] if H > 1 else mod_xy[:, 0]
+        if H > 1:
+            diffs[:, 1:] = mod_xy[:, 1:] - mod_xy[:, :-1]
+        spd = torch.norm(diffs, dim=-1)
+        new_yaw = torch.where(
+            spd > 0.15,
+            torch.atan2(diffs[..., 1], diffs[..., 0]),
+            base_yaw,
+        )
+        modes.append(torch.stack([px, py, new_yaw], dim=-1).unsqueeze(1))
+        tie_breaks.append(1e-3 * (abs(sc - 1.0) + abs(lat)))
 
     proposals = torch.cat(modes[:33], dim=1)  # (B, 33, H, 3)
-    mean_l2 = torch.norm(proposals[..., :2] - base_xy.unsqueeze(1), dim=-1).mean(dim=-1)
-    base_scores = -mean_l2 / max(prior_sigma, 1e-3)
+    dx = proposals[..., 0] - base_xy[:, None, :, 0]
+    dy = proposals[..., 1] - base_xy[:, None, :, 1]
+    long_err = dx * cos_b.unsqueeze(1) + dy * sin_b.unsqueeze(1)
+    lat_err = -dx * sin_b.unsqueeze(1) + dy * cos_b.unsqueeze(1)
+    sq_asym = 0.6 * long_err.pow(2) + 2.0 * lat_err.pow(2)
+    weighted_dist = torch.where(sq_asym > 1e-12, torch.sqrt(sq_asym.clamp(min=1e-12)), torch.zeros_like(sq_asym))
+    tie_t = torch.tensor(tie_breaks[:33], device=device, dtype=dtype).view(1, -1)
+    base_scores = -(weighted_dist.mean(dim=-1) / max(prior_sigma, 1e-3) + tie_t)
+    base_scores[:, 0] = 0.0
     return proposals, base_scores
 
 

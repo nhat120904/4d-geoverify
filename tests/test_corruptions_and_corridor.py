@@ -85,6 +85,32 @@ def test_rerank_navhard_script_mock(tmp_path):
     torch.save(manifest, manifest_p)
 
     out_dir = tmp_path / "navhard_out"
+    cache_dir = tmp_path / "bev_cache"
+    cmd = [
+        sys.executable,
+        "scripts/rerank_navhard_with_geoverify4d.py",
+        "--config",
+        "configs/navsim_v2.yaml",
+        "--checkpoint",
+        str(ckpt_p),
+        "--manifest",
+        str(manifest_p),
+        "--bev-cache-dir",
+        str(cache_dir),
+        "--output-dir",
+        str(out_dir),
+        "--shard-size",
+        "1",
+        "--device",
+        "cpu",
+        "--use-mock-encoders",
+    ]
+    subprocess.check_call(cmd)
+    assert (cache_dir / "shard_000.pt").is_file()
+    assert (cache_dir / "shard_001.pt").is_file()
+
+    # Second run hits sharded cache cleanly without needing encoders
+    out_dir2 = tmp_path / "navhard_out2"
     subprocess.check_call(
         [
             sys.executable,
@@ -95,16 +121,19 @@ def test_rerank_navhard_script_mock(tmp_path):
             str(ckpt_p),
             "--manifest",
             str(manifest_p),
+            "--bev-cache-dir",
+            str(cache_dir),
             "--output-dir",
-            str(out_dir),
+            str(out_dir2),
+            "--shard-size",
+            "1",
             "--device",
             "cpu",
-            "--use-mock-encoders",
         ]
     )
 
     for variant in ("ltf_base", "ltf_vjepa2d", "ltf_static3d", "ltf_geoverify4d"):
-        p = out_dir / f"poses_{variant}.pkl"
+        p = out_dir2 / f"poses_{variant}.pkl"
         assert p.exists()
         with open(p, "rb") as f:
             data = pickle.load(f)

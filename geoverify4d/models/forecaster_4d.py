@@ -291,3 +291,38 @@ def compute_4d_geo_loss(
         "loss_gnd": float((loss_gnd_bce + 0.4 * loss_gnd_dice).detach().item()),
     }
     return total, stats
+
+
+def anchor_4d_probs_with_t0(
+    probs_4d: torch.Tensor,
+    bev_t0: torch.Tensor,
+    vis_t0: torch.Tensor,
+    obs_noise_floor: float = 0.15,
+) -> torch.Tensor:
+    """Anchor 4D BEV forecasts with calibrated t=0 geometry to prevent cross-dataset domain shift.
+
+    Ground/drivable surface is anchored to the observed camera-visible t=0 ground map where
+    visible, relying on learned 4D prediction only in occluded cells. Obstacles combine a
+    near-field static anchor with denoised temporally weighted 4D dynamic occupancy.
+
+    Args:
+        probs_4d: (B, H, 2, Nx, Ny) predicted future BEV probabilities.
+        bev_t0:   (B, 2, Nx, Ny) calibrated t=0 lifted BEV [obs, ground].
+        vis_t0:   (B, 1, Nx, Ny) t=0 multiview camera visibility mask.
+    Returns:
+        fused_probs: (B, H, 2, Nx, Ny) physics-anchored 4D BEV probabilities.
+    """
+    _, H, _, Nx, Ny = probs_4d.shape
+    device = probs_4d.device
+    dtype = probs_4d.dtype
+
+    vis_m = vis_t0[:, 0].unsqueeze(1).expand(-1, H, Nx, Ny).to(dtype).clamp(0.0, 1.0)
+    gnd_t0 = bev_t0[:, 1].unsqueeze(1).expand(-1, H, Nx, Ny).to(dtype)
+    gnd_fused = vis_m * gnd_t0 + (1.0 - vis_m) * probs_4d[:, :, 1].to(dtype)
+
+    w_static = torch.linspace(0.95, 0.55, H, device=device, dtype=dtype).view(1, H, 1, 1)
+    w_dyn = torch.linspace(0.55, 0.90, H, device=device, dtype=dtype).view(1, H, 1, 1)
+    obs_dyn_clean = F.relu(probs_4d[:, :, 0].to(dtype) - obs_noise_floor) / max(1.0 - obs_noise_floor, 1e-4)
+    obs_t0 = bev_t0[:, 0].unsqueeze(1).expand(-1, H, Nx, Ny).to(dtype)
+    obs_fused = torch.maximum(w_static * obs_t0, w_dyn * obs_dyn_clean).clamp(0.0, 1.0)
+    return torch.stack([obs_fused, gnd_fused.clamp(0.0, 1.0)], dim=2)

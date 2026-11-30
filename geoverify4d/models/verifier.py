@@ -294,3 +294,39 @@ def compute_verifier_loss(
         "loss_jepa": float(l_jepa.detach().item()),
     }
     return total, stats
+
+
+def select_safety_gated_trajectory(
+    v_out: Dict[str, torch.Tensor],
+    trigger_obs_thresh: float = 0.20,
+    min_obs_reduction: float = 0.10,
+    max_road_increase: float = 0.25,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Select base trajectory (index 0) unless base violates safety AND a candidate reduces risk safely.
+
+    Args:
+        v_out: output dict from `GeoEnergyVerifier4D.forward` containing `total_scores`,
+               `e_obs`, and `e_road` of shape (B, M), where m=0 is the base trajectory.
+    Returns:
+        best_idx:  (B,) int64 selected candidate index per batch element.
+        triggered: (B,) bool indicating whether safety intervention was triggered.
+    """
+    scores = v_out["total_scores"]
+    e_obs = v_out["e_obs"]
+    e_road = v_out["e_road"]
+    B, M = scores.shape
+
+    base_obs = e_obs[:, :1]
+    base_road = e_road[:, :1]
+    triggered = e_obs[:, 0] >= trigger_obs_thresh
+
+    eligible = torch.ones((B, M), dtype=torch.bool, device=scores.device)
+    if M > 1:
+        eligible[:, 1:] = (e_obs[:, 1:] <= (base_obs - min_obs_reduction)) & (
+            e_road[:, 1:] <= (base_road + max_road_increase)
+        )
+
+    masked_scores = torch.where(eligible, scores, torch.full_like(scores, -1e9))
+    cand_best = masked_scores.argmax(dim=-1)
+    best_idx = torch.where(triggered, cand_best, torch.zeros_like(cand_best))
+    return best_idx, triggered
