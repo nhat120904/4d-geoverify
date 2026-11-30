@@ -18,8 +18,19 @@ SPLIT_MAP_URL = (
 )
 CAMERA_SPLIT_URL_TEMPLATE = (
     "https://huggingface.co/datasets/OpenDriveLab/OpenScene/resolve/main/"
-    "openscene-v1.1/openscene_sensor_test_camera/{split_name}.tgz"
+    "openscene-v1.1/openscene_sensor_test_camera/{archive_name}.tgz"
 )
+
+
+def camera_split_url(split_name: str) -> str:
+    """Convert JSON key `openscene_sensor_test_{i}` into `openscene_sensor_test_camera_{i}.tgz` URL."""
+    if split_name.startswith("openscene_sensor_test_camera_"):
+        archive_name = split_name
+    elif split_name.startswith("openscene_sensor_test_"):
+        archive_name = split_name.replace("openscene_sensor_test_", "openscene_sensor_test_camera_", 1)
+    else:
+        archive_name = split_name
+    return CAMERA_SPLIT_URL_TEMPLATE.format(archive_name=archive_name)
 
 
 def select_needed_camera_splits(
@@ -150,7 +161,7 @@ def _process_single_split(
 
     copied = 0
     try:
-        url = CAMERA_SPLIT_URL_TEMPLATE.format(split_name=split_name)
+        url = camera_split_url(split_name)
         _download_with_retries(url, tgz_path, retries=3)
 
         wildcards = [f"*{cam}*" for cam in cameras]

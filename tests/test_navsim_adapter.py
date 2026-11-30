@@ -20,6 +20,7 @@ from geoverify4d.planners.proposals import (
 from scripts.calibrate_navsim import calibrate_three_lambdas
 from scripts.fetch_navhard_stage1_sensors import (
     _find_extracted_sensor_root,
+    camera_split_url,
     select_needed_camera_splits,
 )
 from scripts.score_navhard_submissions import parse_navsim_score_csv
@@ -191,3 +192,12 @@ def test_find_extracted_sensor_root_handles_nested_test_dir(tmp_path):
     found = _find_extracted_sensor_root(tmp_path, [log_name])
     assert found == tmp_path / "openscene-v1.1" / "sensor_blobs" / "test"
     assert (found / log_name / "CAM_F0" / "frame.jpg").is_file()
+
+
+def test_camera_split_url_maps_json_keys():
+    expected = (
+        "https://huggingface.co/datasets/OpenDriveLab/OpenScene/resolve/main/"
+        "openscene-v1.1/openscene_sensor_test_camera/openscene_sensor_test_camera_29.tgz"
+    )
+    assert camera_split_url("openscene_sensor_test_29") == expected
+    assert camera_split_url("openscene_sensor_test_camera_29") == expected
