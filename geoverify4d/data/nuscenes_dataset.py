@@ -168,6 +168,17 @@ class NuScenesMiniIndex:
                             future_tokens=fut_toks,
                         )
                     )
+
+        # If partial dataset blobs leave train or val empty, auto-split available scenes cleanly
+        has_train = any(w.split == "train" for w in windows)
+        has_val = any(w.split == "val" for w in windows)
+        if windows and (not has_train or not has_val):
+            avail_scenes = sorted({w.scene_name for w in windows})
+            if len(avail_scenes) >= 2:
+                n_val = max(1, int(round(0.18 * len(avail_scenes))))
+                val_set = set(avail_scenes[-n_val:])
+                for w in windows:
+                    w.split = "val" if w.scene_name in val_set else "train"
         return windows
 
     def get_camera_frame(
@@ -268,10 +279,29 @@ class CachedGeoVerifyDataset(Dataset):
     """Loads pre-extracted frozen V-JEPA2 + Depth Anything V2 4D BEV caches."""
 
     def __init__(self, cache_dir: str | Path, split: str = "train") -> None:
-        self.cache_dir = Path(cache_dir) / split
-        self.files = sorted(self.cache_dir.glob("*.pt"))
+        root = Path(cache_dir)
+        self.cache_dir = root / split
+        train_files = sorted((root / "train").glob("*.pt"))
+        val_files = sorted((root / "val").glob("*.pt"))
+
+        if not val_files and train_files:
+            scenes = sorted({f.stem.split("_")[0] for f in train_files})
+            if len(scenes) >= 2:
+                n_val = max(1, int(round(0.18 * len(scenes))))
+                val_set = set(scenes[-n_val:])
+                if split == "val":
+                    self.files = [f for f in train_files if f.stem.split("_")[0] in val_set]
+                elif split == "train":
+                    self.files = [f for f in train_files if f.stem.split("_")[0] not in val_set]
+                else:
+                    self.files = sorted(self.cache_dir.glob("*.pt"))
+            else:
+                self.files = sorted(self.cache_dir.glob("*.pt"))
+        else:
+            self.files = sorted(self.cache_dir.glob("*.pt"))
+
         if not self.files:
-            raise FileNotFoundError(f"No cached .pt files found in {self.cache_dir}")
+            raise FileNotFoundError(f"No cached .pt files found for split='{split}' in {root}")
 
     def __len__(self) -> int:
         return len(self.files)

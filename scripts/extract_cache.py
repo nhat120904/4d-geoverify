@@ -78,9 +78,12 @@ def main() -> None:
     (cache_root / "train").mkdir(parents=True, exist_ok=True)
     (cache_root / "val").mkdir(parents=True, exist_ok=True)
 
-    # Check if all target files already exist
+    # Check if all target files already exist in either train/ or val/ (handles auto-split)
     pending_windows = [
-        w for w in windows if not (cache_root / w.split / f"{w.scene_name}_{w.sample_token}.pt").exists()
+        w
+        for w in windows
+        if not (cache_root / "train" / f"{w.scene_name}_{w.sample_token}.pt").exists()
+        and not (cache_root / "val" / f"{w.scene_name}_{w.sample_token}.pt").exists()
     ]
     if not pending_windows:
         print("[cache] All window caches already exist. Skipping extraction.")

@@ -11,7 +11,7 @@ import torch
 from PIL import Image
 
 from geoverify4d.config import GeoVerifyConfig
-from geoverify4d.data.nuscenes_dataset import NuScenesMiniIndex
+from geoverify4d.data.nuscenes_dataset import CachedGeoVerifyDataset, NuScenesMiniIndex
 from geoverify4d.eval.corruptions import CORRUPTIONS, apply_corruption
 from geoverify4d.models.forecaster_4d import GeoForecaster4D
 from geoverify4d.models.verifier import GeoEnergyVerifier4D
@@ -111,3 +111,20 @@ def test_rerank_navhard_script_mock(tmp_path):
         assert data["first_stage"]["tok_0"].shape == (8, 3)
         assert data["second_stage"]["tok_1"].shape == (8, 3)
         assert np.isfinite(data["second_stage"]["tok_1"]).all()
+
+
+def test_cached_dataset_auto_splits_empty_val_by_scene(tmp_path):
+    (tmp_path / "train").mkdir()
+    (tmp_path / "val").mkdir()
+    for s_idx in range(1, 11):
+        for w_idx in range(2):
+            p = tmp_path / "train" / f"scene-{s_idx:04d}_tok{w_idx}.pt"
+            torch.save({"dummy": s_idx}, p)
+
+    tr_ds = CachedGeoVerifyDataset(tmp_path, split="train")
+    va_ds = CachedGeoVerifyDataset(tmp_path, split="val")
+    tr_scenes = {p.stem.split("_")[0] for p in tr_ds.files}
+    va_scenes = {p.stem.split("_")[0] for p in va_ds.files}
+    assert len(tr_ds) == 16
+    assert len(va_ds) == 4
+    assert not (tr_scenes & va_scenes)
