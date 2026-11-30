@@ -23,7 +23,14 @@ except ImportError:
     Trajectory = None
     TrajectorySampling = None
 
-VARIANTS = ["ltf_base", "ltf_vjepa2d", "ltf_static3d", "ltf_geoverify4d_dec", "ltf_geoverify4d"]
+VARIANTS = [
+    "ltf_base",
+    "ltf_vjepa2d",
+    "ltf_static3d",
+    "ltf_geoverify4d_dec",
+    "ltf_geoverify4d_novjepa",
+    "ltf_geoverify4d",
+]
 
 _WORKER_STATE: Dict[str, Any] = {}
 
@@ -345,6 +352,7 @@ def main() -> None:
     parser.add_argument("--work-dir", type=str, default="outputs/navhard")
     parser.add_argument("--metric-cache-path", type=str, default=None)
     parser.add_argument("--split", type=str, default="navhard_two_stage")
+    parser.add_argument("--variants", nargs="*", default=None, help="Optional subset of variants to score")
     parser.add_argument("--num-workers", type=int, default=min(12, os.cpu_count() or 2))
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
@@ -387,7 +395,16 @@ def main() -> None:
     pending_variants: List[Tuple[str, dict]] = []
     cached_rows: Dict[str, Dict[str, object]] = {}
 
-    for variant in VARIANTS:
+    if args.variants:
+        variants = list(args.variants)
+    else:
+        variants = list(VARIANTS)
+        for extra_p in sorted(work_dir.glob("poses_*.pkl")):
+            v_name = extra_p.stem[len("poses_") :]
+            if v_name not in variants:
+                variants.append(v_name)
+
+    for variant in variants:
         poses_p = work_dir / f"poses_{variant}.pkl"
         if not poses_p.exists():
             print(f"[skip] Missing {poses_p}")
@@ -434,14 +451,14 @@ def main() -> None:
                 os.replace(tmp_csv, csv_p)
                 cached_rows[variant] = parse_navsim_score_csv(csv_p, variant)
 
-                partial_rows = [cached_rows[v] for v in VARIANTS if v in cached_rows]
+                partial_rows = [cached_rows[v] for v in variants if v in cached_rows]
                 _write_summary_outputs(partial_rows, work_dir)
         finally:
             if pool is not None:
                 pool.close()
                 pool.join()
 
-    summary_rows = [cached_rows[v] for v in VARIANTS if v in cached_rows]
+    summary_rows = [cached_rows[v] for v in variants if v in cached_rows]
     _write_summary_outputs(summary_rows, work_dir)
 
 

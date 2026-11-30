@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import tarfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from scipy.spatial.transform import Rotation
 from torch.utils.data import Dataset
 
@@ -275,12 +277,105 @@ class NuScenesMiniIndex:
         return boxes_per_step
 
 
+def ensure_nuscenes_meta(meta_dir: Optional[str], meta_tgz: Optional[str], version: str = "v1.0-trainval") -> Optional[Path]:
+    """Locate or extract only required JSON metadata tables from v1.0-trainval_meta.tgz."""
+    if meta_dir:
+        p = Path(meta_dir)
+        if (p / version / "scene.json").is_file():
+            return p
+
+    if not meta_tgz:
+        return None
+    tgz_p = Path(meta_tgz)
+    if not tgz_p.is_file():
+        raise FileNotFoundError(f"Metadata archive not found: {tgz_p}")
+
+    out_root = Path(meta_dir) if meta_dir else Path("data/nuscenes_meta")
+    if (out_root / version / "scene.json").is_file():
+        return out_root
+
+    needed = {
+        f"{version}/scene.json",
+        f"{version}/sample.json",
+        f"{version}/sample_data.json",
+        f"{version}/calibrated_sensor.json",
+        f"{version}/ego_pose.json",
+        f"{version}/sample_annotation.json",
+        f"{version}/instance.json",
+        f"{version}/category.json",
+    }
+    print(f"[meta] Extracting 8 nuScenes JSON tables from {tgz_p} -> {out_root} ...")
+    out_root.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(tgz_p, "r:gz") as tf:
+        for member in tf.getmembers():
+            norm_name = member.name.lstrip("./")
+            if norm_name in needed and member.isfile():
+                dst = out_root / norm_name
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                with tf.extractfile(member) as src, open(dst, "wb") as out_f:
+                    out_f.write(src.read())
+    if not (out_root / version / "scene.json").is_file():
+        raise RuntimeError(f"Failed to extract {version}/scene.json from {tgz_p}")
+    return out_root
+
+
+def warp_bev_ego_rigid(
+    bev: torch.Tensor,
+    dx: float,
+    dy: float,
+    dyaw: float,
+    bev_cfg: BEVConfig,
+) -> torch.Tensor:
+    """Warp a BEV grid `(C, Nx, Ny)` from ego frame A to ego frame B.
+
+    `(dx, dy, dyaw)` is frame B's pose expressed in frame A (`T_B_to_A`), so a
+    point `(x_B, y_B)` maps to `p_A = R(dyaw) @ p_B + [dx, dy]^T`.
+    """
+    C, nx, ny = bev.shape
+    device, dtype = bev.device, bev.dtype
+    xs = torch.linspace(
+        bev_cfg.x_min + 0.5 * bev_cfg.resolution,
+        bev_cfg.x_max - 0.5 * bev_cfg.resolution,
+        nx,
+        device=device,
+        dtype=dtype,
+    )
+    ys = torch.linspace(
+        bev_cfg.y_min + 0.5 * bev_cfg.resolution,
+        bev_cfg.y_max - 0.5 * bev_cfg.resolution,
+        ny,
+        device=device,
+        dtype=dtype,
+    )
+    gx, gy = torch.meshgrid(xs, ys, indexing="ij")
+    c = float(np.cos(dyaw))
+    s = float(np.sin(dyaw))
+    xa = c * gx - s * gy + float(dx)
+    ya = s * gx + c * gy + float(dy)
+
+    norm_x = 2.0 * (xa - bev_cfg.x_min) / (bev_cfg.x_max - bev_cfg.x_min) - 1.0
+    norm_y = 2.0 * (ya - bev_cfg.y_min) / (bev_cfg.y_max - bev_cfg.y_min) - 1.0
+    grid = torch.stack([norm_y, norm_x], dim=-1).unsqueeze(0)  # (1, Nx, Ny, 2)
+    warped = F.grid_sample(
+        bev.unsqueeze(0), grid, mode="bilinear", padding_mode="zeros", align_corners=False
+    )
+    return warped.squeeze(0)
+
+
 class CachedGeoVerifyDataset(Dataset):
     """Loads pre-extracted frozen V-JEPA2 + Depth Anything V2 4D BEV caches."""
 
-    def __init__(self, cache_dir: str | Path, split: str = "train") -> None:
+    def __init__(
+        self,
+        cache_dir: str | Path,
+        split: str = "train",
+        meta_dir: str | Path | None = None,
+        version: str = "v1.0-trainval",
+        bev_cfg: BEVConfig | None = None,
+    ) -> None:
         root = Path(cache_dir)
         self.cache_dir = root / split
+        self.bev_cfg = bev_cfg or BEVConfig()
         train_files = sorted((root / "train").glob("*.pt"))
         val_files = sorted((root / "val").glob("*.pt"))
 
@@ -303,15 +398,49 @@ class CachedGeoVerifyDataset(Dataset):
         if not self.files:
             raise FileNotFoundError(f"No cached .pt files found for split='{split}' in {root}")
 
+        # Optional 3-frame ego-compensated history lookup using existing cached t-2 windows
+        self.tok_to_file: Dict[str, Path] = {}
+        self.prev_prev_tok: Dict[str, str] = {}
+        if meta_dir is not None:
+            sample_json = Path(meta_dir) / version / "sample.json"
+            if sample_json.is_file():
+                for f in train_files + val_files:
+                    parts = f.stem.split("_", 1)
+                    if len(parts) == 2:
+                        self.tok_to_file[parts[1]] = f
+                with open(sample_json, "r", encoding="utf-8") as sf:
+                    samples = json.load(sf)
+                prev_map = {s["token"]: s.get("prev", "") for s in samples}
+                for tok, p1 in prev_map.items():
+                    p2 = prev_map.get(p1, "") if p1 else ""
+                    if p2 and p2 in self.tok_to_file:
+                        self.prev_prev_tok[tok] = p2
+
     def __len__(self) -> int:
         return len(self.files)
 
+    def _load_ego_aligned_history(self, sample_id: str, bev_t0: torch.Tensor) -> torch.Tensor:
+        """Return `(2, 2, Nx, Ny)` tensor [bev_{t-2 -> t}, bev_{t-1 -> t}] in current t=0 ego frame."""
+        tok = sample_id.split("_", 1)[1] if "_" in sample_id else ""
+        p2_tok = self.prev_prev_tok.get(tok, "")
+        if p2_tok and p2_tok in self.tok_to_file:
+            prev_item = torch.load(self.tok_to_file[p2_tok], map_location="cpu", weights_only=False)
+            dx, dy, dyaw = map(float, prev_item["expert_traj"][1])
+            bev_m2 = warp_bev_ego_rigid(prev_item["bev_t0"].float(), dx, dy, dyaw, self.bev_cfg)
+            bev_m1 = warp_bev_ego_rigid(prev_item["bev_future"][0].float(), dx, dy, dyaw, self.bev_cfg)
+            return torch.stack([bev_m2, bev_m1], dim=0)
+        return bev_t0.unsqueeze(0).expand(2, -1, -1, -1).clone()
+
     def __getitem__(self, idx: int) -> dict:
         item = torch.load(self.files[idx], map_location="cpu", weights_only=False)
+        bev_t0 = item["bev_t0"].float()
+        sample_id = item.get("sample_id", self.files[idx].stem)
+        bev_hist = self._load_ego_aligned_history(sample_id, bev_t0)
         return {
             "vis_tokens": item["vis_tokens"].float(),
             "z_fut_pooled": item["z_fut_pooled"].float(),
-            "bev_t0": item["bev_t0"].float(),
+            "bev_t0": bev_t0,
+            "bev_hist": bev_hist,
             "vis_t0": item["vis_t0"].float(),
             "bev_future": item["bev_future"].float(),
             "vis_future": item["vis_future"].float(),
@@ -319,13 +448,13 @@ class CachedGeoVerifyDataset(Dataset):
             "expert_traj": item["expert_traj"].float(),
             "command": int(item["command"]),
             "gt_boxes": item.get("gt_boxes", []),
-            "sample_id": item.get("sample_id", self.files[idx].stem),
+            "sample_id": sample_id,
         }
 
 
 def collate_geoverify_batch(batch: List[dict]) -> dict:
     """Custom collate preserving variable-length eval-only GT OBB lists."""
-    return {
+    out = {
         "vis_tokens": torch.stack([b["vis_tokens"] for b in batch], dim=0),
         "z_fut_pooled": torch.stack([b["z_fut_pooled"] for b in batch], dim=0),
         "bev_t0": torch.stack([b["bev_t0"] for b in batch], dim=0),
@@ -338,3 +467,6 @@ def collate_geoverify_batch(batch: List[dict]) -> dict:
         "gt_boxes": [b["gt_boxes"] for b in batch],
         "sample_id": [b["sample_id"] for b in batch],
     }
+    if "bev_hist" in batch[0]:
+        out["bev_hist"] = torch.stack([b["bev_hist"] for b in batch], dim=0)
+    return out

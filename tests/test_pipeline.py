@@ -9,7 +9,6 @@ import torch
 from geoverify4d.config import BEVConfig, GeoVerifyConfig
 from geoverify4d.data.counterfactuals import generate_counterfactual_negatives
 from geoverify4d.data.synthetic import SyntheticDynamicTrafficDataset
-from geoverify4d.geometry.advection import advect_4d_bev_from_history
 from geoverify4d.geometry.lifting import (
     calibrate_depth_from_ground_plane,
     check_obb_collision_sat,
@@ -20,7 +19,9 @@ from geoverify4d.geometry.lifting import (
 from geoverify4d.models.forecaster_4d import (
     GeoForecaster4D,
     anchor_4d_probs_with_t0,
+    compute_4d_flow_loss,
     compute_4d_geo_loss,
+    noisy_or_forward_splat,
 )
 from geoverify4d.models.verifier import (
     GeoEnergyVerifier4D,
@@ -252,51 +253,128 @@ def test_select_safety_gated_trajectory_protects_safe_base_and_allows_safe_overr
     assert triggered.tolist() == [False, True]
 
 
-def _paint_box_bev(obs: np.ndarray, bev_cfg: BEVConfig, cx: float, cy: float, lx: float = 4.0, ly: float = 2.0) -> None:
-    ix0 = max(0, int((cx - 0.5 * lx - bev_cfg.x_min) / bev_cfg.resolution))
-    ix1 = min(bev_cfg.nx, int((cx + 0.5 * lx - bev_cfg.x_min) / bev_cfg.resolution) + 1)
-    iy0 = max(0, int((cy - 0.5 * ly - bev_cfg.y_min) / bev_cfg.resolution))
-    iy1 = min(bev_cfg.ny, int((cy + 0.5 * ly - bev_cfg.y_min) / bev_cfg.resolution) + 1)
-    obs[ix0:ix1, iy0:iy1] = 0.9
-
-
-def test_advect_4d_bev_moving_lead_static_wall_and_crossing():
+def test_noisy_or_forward_splat_identity_and_transport():
     bev_cfg = BEVConfig()
-    # 1. Moving lead car (10 m/s ahead of ego driving 10 m/s -> constant 14m relative distance)
-    bev_hist = np.zeros((3, 2, bev_cfg.nx, bev_cfg.ny), dtype=np.float32)
-    bev_hist[:, 1, 15:65, 32:48] = 0.9  # Road corridor
-    for k in range(3):
-        _paint_box_bev(bev_hist[k, 0], bev_cfg, cx=14.0, cy=0.0)
-        # Also place a stationary parked car (world x=26m -> ego frame 26, 21, 16)
-        _paint_box_bev(bev_hist[k, 0], bev_cfg, cx=26.0 - 5.0 * k, cy=5.0)
+    B, H, Nx, Ny = 1, 4, bev_cfg.nx, bev_cfg.ny
+    obs_t0 = torch.zeros(B, Nx, Ny, dtype=torch.float32)
+    ix0 = int((14.0 - bev_cfg.x_min) / bev_cfg.resolution)
+    iy0 = int((0.0 - bev_cfg.y_min) / bev_cfg.resolution)
+    obs_t0[0, ix0 - 2 : ix0 + 3, iy0 - 1 : iy0 + 2] = 0.95
 
-    ego_kin = np.tile(np.array([[10.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32), (4, 1))
-    probs_adv, info = advect_4d_bev_from_history(bev_hist, ego_kin, bev_cfg, horizon=8, dt=0.5)
-    assert info["num_dynamic"] == 1
-    vx, vy = info["velocities_mps"][0]
-    assert abs(vx - 10.0) <= 1.0 and abs(vy) <= 1.0
+    # 1. Exact identity when disp == 0
+    zero_disp = torch.zeros(B, H, 2, Nx, Ny, dtype=torch.float32)
+    obs_id = noisy_or_forward_splat(obs_t0, zero_disp, bev_cfg)
+    assert (obs_id[0, 0] - obs_t0[0].clamp(0.0, 1.0 - 1e-4)).abs().max().item() < 1e-4
 
-    # At h=2 (t=1.0s), moving lead car at x=14m must clear 14m and appear at x=24m
-    ix_14 = int((14.0 - bev_cfg.x_min) / bev_cfg.resolution)
-    ix_24 = int((24.0 - bev_cfg.x_min) / bev_cfg.resolution)
-    iy_0 = int((0.0 - bev_cfg.y_min) / bev_cfg.resolution)
-    assert probs_adv[1, 0, ix_14, iy_0] == 0.0
-    assert probs_adv[1, 0, ix_24, iy_0] > 0.8
+    # 2. Clean forward transport (+4.0 m along +x) without ghosting at t=0 location
+    disp = torch.zeros(B, H, 2, Nx, Ny, dtype=torch.float32, requires_grad=True)
+    disp_shift = torch.zeros_like(disp)
+    disp_shift[:, :, 0] = 4.0  # +4.0 m = +8 cells
+    obs_moved = noisy_or_forward_splat(obs_t0, disp + disp_shift, bev_cfg)
+    ix_dest = ix0 + 8
+    assert obs_moved[0, 0, ix0, iy0].item() < 0.01  # vacated cleanly, zero ghosting
+    assert obs_moved[0, 0, ix_dest, iy0].item() > 0.90  # moved crisply
 
-    # Stationary parked car at t=0 (cx=16.0, cy=5.0) stays crisp at cx=16.0, cy=5.0 across all steps
-    ix_park = int((16.0 - bev_cfg.x_min) / bev_cfg.resolution)
-    iy_park = int((5.0 - bev_cfg.y_min) / bev_cfg.resolution)
-    assert (probs_adv[:, 0, ix_park, iy_park] > 0.8).all()
-    assert (probs_adv[:, 1, 40, iy_0] > 0.8).all()
+    # Gradient w.r.t. displacement must be finite and non-zero
+    loss = (1.0 - obs_moved[:, :, ix_dest + 1, iy0]).sum()
+    loss.backward()
+    assert torch.isfinite(disp.grad).all()
+    assert disp.grad.abs().sum().item() > 0.0
 
-    # 2. Crossing vehicle moving laterally vy = -6.0 m/s across road ahead of stopped ego
-    bev_cross = np.zeros((3, 2, bev_cfg.nx, bev_cfg.ny), dtype=np.float32)
-    bev_cross[:, 1, 15:65, 20:60] = 0.9  # Road support
-    for k, cy in enumerate((9.0, 6.0, 3.0)):
-        _paint_box_bev(bev_cross[k, 0], bev_cfg, cx=15.0, cy=cy, lx=2.0, ly=3.5)
-    ego_stop = np.zeros((4, 5), dtype=np.float32)
-    probs_cross, info_cross = advect_4d_bev_from_history(bev_cross, ego_stop, bev_cfg, horizon=8, dt=0.5)
-    assert info_cross["num_dynamic"] == 1
-    ix_15 = int((15.0 - bev_cfg.x_min) / bev_cfg.resolution)
-    # At h=1 (t=0.5s), crossing vehicle moves from y=3.0 -> y=0.0!
-    assert probs_cross[0, 0, ix_15, iy_0] > 0.8
+
+def test_flow_4d_modes_zero_init_and_anti_collapse_gradients():
+    cfg = GeoVerifyConfig()
+    cfg.model.d_model = 128
+    cfg.model.num_heads = 4
+    H = 6
+    B = 2
+    bev_t0 = torch.zeros(B, 2, cfg.bev.nx, cfg.bev.ny)
+    ix0 = int((14.0 - cfg.bev.x_min) / cfg.bev.resolution)
+    iy0 = int((0.0 - cfg.bev.y_min) / cfg.bev.resolution)
+    bev_t0[:, 0, ix0 - 1 : ix0 + 2, iy0 - 1 : iy0 + 2] = 0.92
+    bev_t0[:, 1, 15:65, 30:50] = 0.90
+
+    vis_t0 = torch.ones(B, 1, cfg.bev.nx, cfg.bev.ny)
+    vis_fut = torch.ones(B, H, 1, cfg.bev.nx, cfg.bev.ny)
+    bev_fut = torch.zeros(B, H, 2, cfg.bev.nx, cfg.bev.ny)
+    bev_fut[:, :, 1] = bev_t0[:, 1:2]
+    # Shift dynamic car forward by 4.0 m (+8 cells) and backward by -4.0 m (-8 cells)
+    bev_fut[0, :, 0, ix0 + 7 : ix0 + 10, iy0 - 1 : iy0 + 2] = 0.92
+    bev_fut[1, :, 0, ix0 - 9 : ix0 - 6, iy0 - 1 : iy0 + 2] = 0.92
+
+    vis_tokens = torch.randn(B, 3, 2, 8, 8, 128)
+    ego_kin = torch.zeros(B, 4, 5)
+
+    for mode in ("flow_4d", "flow_4d_no_vjepa"):
+        cfg.model.forecaster_mode = mode
+        forecaster = GeoForecaster4D(cfg.bev, cfg.model, visual_dim=128, horizon=H)
+        f_out = forecaster(vis_tokens, bev_t0, vis_t0, ego_kin)
+        assert f_out["probs"].shape == (B, H, 2, cfg.bev.nx, cfg.bev.ny)
+        assert f_out["vel_bev"].abs().max().item() < 0.05
+        # Near-exact Static 3D match at near-zero initialization
+        assert (f_out["probs"][:, 0, 0] - bev_t0[:, 0].clamp(0.0, 1.0 - 1e-4)).abs().mean().item() < 1e-3
+
+        f_out["vel_bev"].retain_grad()
+        loss, stats = compute_4d_flow_loss(
+            f_out["probs"], f_out["vel_bev"], bev_t0, vis_t0, bev_fut, vis_fut, cfg.bev
+        )
+        assert torch.isfinite(loss)
+        assert stats["loss_pyr"] > 0.0
+        loss.backward()
+
+        assert f_out["vel_bev"].grad is not None and torch.isfinite(f_out["vel_bev"].grad).all()
+        assert f_out["vel_bev"].grad.abs().sum().item() > 0.0
+        assert forecaster.vel_head.weight.grad.abs().sum().item() > 0.0
+        if mode == "flow_4d":
+            assert forecaster.vis_proj[1].weight.grad is not None
+            assert forecaster.vis_proj[1].weight.grad.abs().sum().item() > 0.0
+        else:
+            assert forecaster.vis_proj[1].weight.grad is None
+
+
+def test_warp_bev_ego_rigid_and_flow_4d_hist_bev():
+    from geoverify4d.data.nuscenes_dataset import warp_bev_ego_rigid
+
+    cfg = GeoVerifyConfig()
+    cfg.model.d_model = 128
+    cfg.model.num_heads = 4
+    cfg.model.forecaster_mode = "flow_4d_hist_bev"
+
+    bev_a = torch.zeros(2, cfg.bev.nx, cfg.bev.ny)
+    # Obstacle at (x_A = 16.0, y_A = 2.0) in frame A
+    ixa = int((16.0 - cfg.bev.x_min) / cfg.bev.resolution)
+    iya = int((2.0 - cfg.bev.y_min) / cfg.bev.resolution)
+    bev_a[0, ixa - 1 : ixa + 2, iya - 1 : iya + 2] = 0.95
+    bev_a[1, 20:60, 30:50] = 0.90
+
+    # Frame B moved forward dx = 4.0 m along frame A's +x axis (dy=0, dyaw=0) -> obstacle is at x_B = 12.0 m
+    bev_b = warp_bev_ego_rigid(bev_a, dx=4.0, dy=0.0, dyaw=0.0, bev_cfg=cfg.bev)
+    ixb = int((12.0 - cfg.bev.x_min) / cfg.bev.resolution)
+    assert bev_b[0, ixb, iya].item() > 0.90
+    assert bev_b[0, ixa, iya].item() < 0.05
+
+    # Forward & backward pass for flow_4d_hist_bev (3-frame BEV history, no V-JEPA)
+    B, H = 2, 6
+    bev_t0 = bev_b.unsqueeze(0).expand(B, -1, -1, -1).clone()
+    bev_hist = torch.stack([bev_a, bev_b], dim=0).unsqueeze(0).expand(B, 2, 2, cfg.bev.nx, cfg.bev.ny).clone()
+    vis_t0 = torch.ones(B, 1, cfg.bev.nx, cfg.bev.ny)
+    vis_fut = torch.ones(B, H, 1, cfg.bev.nx, cfg.bev.ny)
+    bev_fut = bev_t0.unsqueeze(1).expand(B, H, 2, cfg.bev.nx, cfg.bev.ny).clone()
+    bev_fut[:, :, 0] = 0.0
+    bev_fut[:, :, 0, ixb - 4 : ixb - 1, iya - 1 : iya + 2] = 0.95
+
+    forecaster = GeoForecaster4D(cfg.bev, cfg.model, visual_dim=128, horizon=H)
+    f_out = forecaster(
+        torch.randn(B, 3, 2, 8, 8, 128),
+        bev_t0,
+        vis_t0,
+        torch.zeros(B, 4, 5),
+        bev_hist=bev_hist,
+    )
+    loss, _ = compute_4d_flow_loss(
+        f_out["probs"], f_out["vel_bev"], bev_t0, vis_t0, bev_fut, vis_fut, cfg.bev
+    )
+    loss.backward()
+    assert forecaster.flow_hist_enc1[0].weight.grad is not None
+    assert forecaster.flow_hist_enc1[0].weight.grad.abs().sum().item() > 0.0
+    assert forecaster.vis_proj[1].weight.grad is None

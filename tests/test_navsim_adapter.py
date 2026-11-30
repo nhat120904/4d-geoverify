@@ -45,8 +45,9 @@ class _MockCameras:
 class _MockEgoStatus:
     ego_velocity: np.ndarray
     ego_acceleration: np.ndarray
-    ego_yaw_rate: float
+    ego_yaw_rate: float | None
     driving_command: np.ndarray
+    ego_pose: np.ndarray | None = None
 
 
 @dataclass
@@ -229,3 +230,26 @@ def test_load_poses_pickle_cross_numpy_compat(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "numpy.core._compat_dummy", dummy_mod)
     resolved = _NumpyCompatUnpickler(io.BytesIO(raw)).find_class("numpy._core._compat_dummy", "Sentinel")
     assert resolved is sentinel
+
+
+def test_extract_command_and_kinematics_wrapped_yaw_rate_from_ego_pose():
+    from geoverify4d.adapters.navsim_agent import _extract_command_and_kinematics
+
+    # Simulate turning across +/-pi wrap boundary with ego_yaw_rate omitted (as in NAVSIM EgoStatus)
+    headings = [3.05, 3.12, -3.09, -3.02]  # +0.07 to +0.073 rad per 0.5s (~ +0.14 rad/s)
+    statuses = [
+        _MockEgoStatus(
+            ego_velocity=np.array([8.0, 0.0], dtype=np.float32),
+            ego_acceleration=np.array([0.0, 0.0], dtype=np.float32),
+            ego_yaw_rate=None,
+            driving_command=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+            ego_pose=np.array([float(i * 4.0), 0.0, h], dtype=np.float32),
+        )
+        for i, h in enumerate(headings)
+    ]
+    ego_kin, cmd = _extract_command_and_kinematics(statuses, dt=0.5)
+    assert cmd == 1
+    assert ego_kin.shape == (1, 4, 5)
+    # Wrapped angular difference across pi -> -pi yields positive ~ +0.14 rad/s, NOT giant negative jump!
+    assert torch.all(ego_kin[0, :, 4] > 0.10)
+    assert torch.all(ego_kin[0, :, 4] < 0.20)

@@ -123,14 +123,36 @@ def _to_pil(img: Any) -> Image.Image:
     return Image.fromarray(arr).convert("RGB")
 
 
-def _extract_command_and_kinematics(ego_statuses: Sequence[Any]) -> Tuple[torch.Tensor, int]:
+def _extract_command_and_kinematics(ego_statuses: Sequence[Any], dt: float = 0.5) -> Tuple[torch.Tensor, int]:
     """Convert NAVSIM EgoStatus history into (1, T_hist, 5) ego_kin and command index."""
+    poses = []
     rows = []
+    has_explicit_yaw_rate = False
     for st in ego_statuses:
         vel = np.asarray(getattr(st, "ego_velocity", [0.0, 0.0]), dtype=np.float32)
         acc = np.asarray(getattr(st, "ego_acceleration", [0.0, 0.0]), dtype=np.float32)
-        yaw_rate = float(getattr(st, "ego_yaw_rate", 0.0))
+        pose = getattr(st, "ego_pose", None)
+        if pose is not None:
+            p_arr = np.asarray(pose, dtype=np.float32).reshape(-1)
+            poses.append([float(p_arr[0]), float(p_arr[1]), float(p_arr[2])] if p_arr.size >= 3 else [0.0, 0.0, 0.0])
+        else:
+            poses.append([0.0, 0.0, 0.0])
+        yr_attr = getattr(st, "ego_yaw_rate", None)
+        if yr_attr is not None:
+            has_explicit_yaw_rate = True
+            yaw_rate = float(yr_attr)
+        else:
+            yaw_rate = 0.0
         rows.append([float(vel[0]), float(vel[1]), float(acc[0]), float(acc[1]), yaw_rate])
+
+    if not has_explicit_yaw_rate and len(poses) >= 2 and dt > 0.0:
+        poses_arr = np.asarray(poses, dtype=np.float32)
+        dh = poses_arr[1:, 2] - poses_arr[:-1, 2]
+        dh_wrapped = np.arctan2(np.sin(dh), np.cos(dh)) / float(dt)
+        rows[0][4] = float(dh_wrapped[0])
+        for i in range(1, len(rows)):
+            rows[i][4] = float(dh_wrapped[i - 1])
+
     ego_kin = torch.tensor(rows, dtype=torch.float32).unsqueeze(0)  # (1, T_hist, 5)
 
     dc = getattr(ego_statuses[-1], "driving_command", None)
@@ -165,6 +187,12 @@ def _adapt_horizon_state_dict(
         tgt_h = forecaster.horizon_emb.shape[0]
         dst = F.interpolate(src, size=tgt_h, mode="linear", align_corners=False)
         f_state["horizon_emb"] = dst.squeeze(0).T.unsqueeze(-1).unsqueeze(-1)
+
+    if "res_horizon_emb" in f_state and f_state["res_horizon_emb"].shape != forecaster.res_horizon_emb.shape:
+        src = f_state["res_horizon_emb"].squeeze(-1).squeeze(-1).T.unsqueeze(0)
+        tgt_h = forecaster.res_horizon_emb.shape[0]
+        dst = F.interpolate(src, size=tgt_h, mode="linear", align_corners=False)
+        f_state["res_horizon_emb"] = dst.squeeze(0).T.unsqueeze(-1).unsqueeze(-1)
 
     if "step_pos" in v_state and v_state["step_pos"].shape != verifier.step_pos.shape:
         src = v_state["step_pos"].squeeze(0).squeeze(0).T.unsqueeze(0)  # (1, D, H_src)

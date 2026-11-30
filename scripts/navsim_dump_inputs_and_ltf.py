@@ -37,12 +37,36 @@ def _extract_cam_transform(cam) -> np.ndarray:
     return T
 
 
-def _extract_kin_and_cmd(ego_statuses) -> tuple[np.ndarray, int]:
-    rows = []
+def _extract_kin_and_cmd(ego_statuses, dt: float = 0.5) -> tuple[np.ndarray, np.ndarray, int]:
+    """Extract ego kinematics (T_hist, 5), ego poses (T_hist, 3), and discrete driving command.
+
+    NAVSIM `EgoStatus` exposes `ego_pose = [x, y, heading]` in the current-frame coordinate system
+    (rather than `ego_yaw_rate`), so we compute angular velocity via wrapped finite differences.
+    """
+    poses = []
+    vels = []
+    accs = []
     for st in ego_statuses:
-        vel = np.asarray(st.ego_velocity, dtype=np.float32)
-        acc = np.asarray(st.ego_acceleration, dtype=np.float32)
-        rows.append([float(vel[0]), float(vel[1]), float(acc[0]), float(acc[1]), 0.0])
+        pose = np.asarray(getattr(st, "ego_pose", [0.0, 0.0, 0.0]), dtype=np.float32).reshape(-1)
+        poses.append([float(pose[0]), float(pose[1]), float(pose[2])] if pose.size >= 3 else [0.0, 0.0, 0.0])
+        vel = np.asarray(getattr(st, "ego_velocity", [0.0, 0.0]), dtype=np.float32).reshape(-1)
+        acc = np.asarray(getattr(st, "ego_acceleration", [0.0, 0.0]), dtype=np.float32).reshape(-1)
+        vels.append([float(vel[0]), float(vel[1])])
+        accs.append([float(acc[0]), float(acc[1])])
+
+    poses_arr = np.asarray(poses, dtype=np.float32)
+    T = len(poses_arr)
+    yaw_rates = np.zeros(T, dtype=np.float32)
+    if T >= 2 and dt > 0.0:
+        dh = poses_arr[1:, 2] - poses_arr[:-1, 2]
+        dh_wrapped = np.arctan2(np.sin(dh), np.cos(dh))
+        yaw_rates[1:] = dh_wrapped / float(dt)
+        yaw_rates[0] = yaw_rates[1]
+
+    rows = [
+        [vels[i][0], vels[i][1], accs[i][0], accs[i][1], float(yaw_rates[i])]
+        for i in range(T)
+    ]
     dc = np.asarray(ego_statuses[-1].driving_command).reshape(-1)
     cmd = 0
     if dc.size >= 3:
@@ -50,7 +74,7 @@ def _extract_kin_and_cmd(ego_statuses) -> tuple[np.ndarray, int]:
             cmd = 1
         elif dc[2] > 0.5:
             cmd = 2
-    return np.asarray(rows, dtype=np.float32), cmd
+    return np.asarray(rows, dtype=np.float32), poses_arr, cmd
 
 
 def _compute_ltf_poses(ltf_agent: TransfuserAgent, agent_input, device: torch.device) -> np.ndarray:
@@ -184,7 +208,7 @@ def main() -> None:
                         T_c2es.append(_extract_cam_transform(cam_obj))
                 cam_paths[ch_attr] = ch_paths
 
-            ego_kin, cmd = _extract_kin_and_cmd(agent_input.ego_statuses[-4:])
+            ego_kin, ego_poses, cmd = _extract_kin_and_cmd(agent_input.ego_statuses[-4:])
             manifest.append(
                 {
                     "token": tok,
@@ -193,6 +217,7 @@ def main() -> None:
                     "Ks": Ks,
                     "T_c2es": T_c2es,
                     "ego_kin": ego_kin,
+                    "ego_poses": ego_poses,
                     "command": int(cmd),
                     "ltf_poses": poses,
                 }

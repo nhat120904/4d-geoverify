@@ -16,11 +16,15 @@ from torch.utils.data import DataLoader
 
 from geoverify4d.config import GeoVerifyConfig
 from geoverify4d.data.counterfactuals import generate_counterfactual_negatives
-from geoverify4d.data.nuscenes_dataset import CachedGeoVerifyDataset, collate_geoverify_batch
+from geoverify4d.data.nuscenes_dataset import (
+    CachedGeoVerifyDataset,
+    collate_geoverify_batch,
+    ensure_nuscenes_meta,
+)
 from geoverify4d.data.synthetic import SyntheticDynamicTrafficDataset
 from geoverify4d.encoders.backbones import resolve_device
 from geoverify4d.eval.metrics import evaluate_predictions
-from geoverify4d.models.forecaster_4d import GeoForecaster4D, compute_4d_geo_loss
+from geoverify4d.models.forecaster_4d import GeoForecaster4D, compute_4d_flow_loss, compute_4d_geo_loss
 from geoverify4d.models.verifier import GeoEnergyVerifier4D, compute_verifier_loss
 from geoverify4d.planners.proposals import (
     BaseImitationScorer,
@@ -42,6 +46,8 @@ def build_datasets(
     cache_dir: str | None = None,
     syn_train: int = 240,
     syn_val: int = 80,
+    meta_dir: str | Path | None = None,
+    version: str = "v1.0-trainval",
 ) -> Tuple[torch.utils.data.Dataset, torch.utils.data.Dataset, int]:
     """Return (train_ds, val_ds, visual_dim)."""
     if dataset_type == "synthetic":
@@ -67,8 +73,8 @@ def build_datasets(
     if dataset_type == "nuscenes_cache":
         if cache_dir is None:
             raise ValueError("--cache-dir is required for dataset=nuscenes_cache")
-        train_ds = CachedGeoVerifyDataset(cache_dir, split="train")
-        val_ds = CachedGeoVerifyDataset(cache_dir, split="val")
+        train_ds = CachedGeoVerifyDataset(cache_dir, split="train", meta_dir=meta_dir, version=version, bev_cfg=cfg.bev)
+        val_ds = CachedGeoVerifyDataset(cache_dir, split="val", meta_dir=meta_dir, version=version, bev_cfg=cfg.bev)
         sample0 = train_ds[0]
         vis_dim = int(sample0["vis_tokens"].shape[-1])
         cfg.encoder.future_horizon = int(sample0["expert_traj"].shape[0])
@@ -138,6 +144,7 @@ def evaluate_model(
     for batch in val_loader:
         vis_tokens = batch["vis_tokens"].to(device)
         bev_t0 = batch["bev_t0"].to(device)
+        bev_hist = batch["bev_hist"].to(device) if "bev_hist" in batch else None
         vis_t0 = batch["vis_t0"].to(device)
         ego_kin = batch["ego_kin"].to(device)
         expert_traj = batch["expert_traj"].to(device)
@@ -146,7 +153,7 @@ def evaluate_model(
         t0 = time.perf_counter()
         proposals = prop_gen.generate(ego_kin)
         base_scores = base_scorer(proposals, ego_kin, command)
-        f_out = forecaster(vis_tokens, bev_t0, vis_t0, ego_kin)
+        f_out = forecaster(vis_tokens, bev_t0, vis_t0, ego_kin, bev_hist=bev_hist)
         v_out = verifier(
             proposals,
             base_scores,
@@ -265,6 +272,7 @@ def train_and_evaluate(
             vis_tokens = batch["vis_tokens"].to(device)
             z_fut_pooled = batch["z_fut_pooled"].to(device)
             bev_t0 = batch["bev_t0"].to(device)
+            bev_hist = batch["bev_hist"].to(device) if "bev_hist" in batch else None
             vis_t0 = batch["vis_t0"].to(device)
             bev_future = batch["bev_future"].to(device)
             vis_future = batch["vis_future"].to(device)
@@ -285,11 +293,22 @@ def train_and_evaluate(
                 base_exp = base_scorer(expert_traj.unsqueeze(1), ego_kin, command).squeeze(1)
                 base_neg = base_scorer(neg_trajs, ego_kin, command)
 
-            f_out = forecaster(vis_tokens, bev_t0, vis_t0, ego_kin)
+            f_out = forecaster(vis_tokens, bev_t0, vis_t0, ego_kin, bev_hist=bev_hist)
 
             loss = torch.tensor(0.0, device=device)
             geo_stats = {"loss_4d_total": 0.0}
-            if cfg.model.forecaster_mode != "static_3d":
+            if cfg.model.forecaster_mode in ("flow_4d", "flow_4d_no_vjepa", "flow_4d_hist_bev"):
+                l_4d, geo_stats = compute_4d_flow_loss(
+                    f_out["probs"],
+                    f_out["vel_bev"],
+                    bev_t0,
+                    vis_t0,
+                    bev_future,
+                    vis_future,
+                    cfg.bev,
+                )
+                loss = loss + cfg.train.w_4d_geo * l_4d
+            elif cfg.model.forecaster_mode != "static_3d":
                 l_4d, geo_stats = compute_4d_geo_loss(
                     f_out["logits"], f_out["probs"], bev_future, vis_future, cfg.bev
                 )
@@ -344,6 +363,9 @@ def main() -> None:
     parser.add_argument("--config", type=str, default="configs/default.yaml")
     parser.add_argument("--dataset", type=str, default="synthetic", choices=["synthetic", "nuscenes_cache"])
     parser.add_argument("--cache-dir", type=str, default="data/cache/nuscenes_mini")
+    parser.add_argument("--meta-dir", type=str, default=None)
+    parser.add_argument("--meta-tgz", type=str, default=None)
+    parser.add_argument("--version", type=str, default="v1.0-trainval")
     parser.add_argument("--forecaster-mode", type=str, default=None)
     parser.add_argument("--verifier-mode", type=str, default=None)
     parser.add_argument("--epochs", type=int, default=None)
@@ -365,7 +387,10 @@ def main() -> None:
     device = resolve_device(args.device)
     print(f"[train] Device: {device} | Dataset: {args.dataset} | Mode: {cfg.model.forecaster_mode}/{cfg.model.verifier_mode}")
 
-    train_ds, val_ds, vis_dim = build_datasets(args.dataset, cfg, cache_dir=args.cache_dir)
+    meta_root = ensure_nuscenes_meta(args.meta_dir, args.meta_tgz, args.version) if args.dataset == "nuscenes_cache" else None
+    train_ds, val_ds, vis_dim = build_datasets(
+        args.dataset, cfg, cache_dir=args.cache_dir, meta_dir=meta_root, version=args.version
+    )
     metrics, history, forecaster, verifier, base_scorer = train_and_evaluate(
         cfg, train_ds, val_ds, vis_dim, device
     )
