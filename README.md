@@ -1,33 +1,59 @@
-# 4D-GeoVerify v2
+# GeoVerify (repo: 4D-GeoVerify)
 
-**Self-Supervised 4D Geometric Grounding for Action-Conditioned Latent World Models in End-to-End Autonomous Driving**
+**Label-free dense camera geometry as a plug-in trajectory verifier for frozen end-to-end planners.** A frozen monocular metric-depth model lifts the front cameras into a ground-calibrated, height-stratified BEV; physics energies (obstacle clearance, drivable-ground support) re-rank the candidate trajectories of a frozen camera-only planner. No training, no 3D box labels, no LiDAR, no simulator-derived labels. The project also studies what geometry such a verifier needs (dense vs boxes, static vs motion-aware).
 
-> 📄 **Full Research Proposal & Engineering Blueprint:** See [docs/RESEARCH_PROPOSAL.md](docs/RESEARCH_PROPOSAL.md) (SOTA positioning, math formulation, 7 architectural/calibration fixes, 4-stage dataset scaling roadmap, and ablation plan).
+> Re-scoped on 2026-12-01 from "self-supervised 4D grounding of frozen V-JEPA features". Full scope, research questions, protocol and results: [docs/RESEARCH_PROPOSAL.md](docs/RESEARCH_PROPOSAL.md).
 
-## Key Architectural Highlights (v2)
-1. **Frozen Encoders Only (`V-JEPA 2` + `Depth Anything V2 Metric`):** Caches multi-view visual & depth features offline; trains only a lightweight 4D BEV Forecaster (`GeoForecaster4D`) + Factorized Verifier (`GeoEnergyVerifier4D`) (`~4.3M` trainable parameters, `2.74 ms/frame` on CUDA).
-2. **Continuous Multi-Frame Self-Supervision:** Uses continuous 2Hz camera sequences (`nuScenes v1.0-trainval` for full pretraining; `nuScenes-mini` for Stage-0 smoke testing) so real future camera frames `t + tau` supervise 4D occupancy without 3D bounding-box labels or simulator privileged scores.
-3. **3-Front-Camera Lifting + Center-Rig Calibration + Occlusion Masking:** Calibrates monocular depth scale online from camera mounting height (`center camera` shared across the rig), splats into a height-stratified 2-channel BEV grid (`Obstacle z ∈ [0.40, 2.50] m`, `Ground z ∈ [-0.45, 0.35] m`), and masks occluded rays behind foreground obstacles.
-4. **Factorized Physics + Semantic Energy Verifier:** Separates ego-frame 4D occupancy forecasting from footprint sweeping (`E_obs` with excess-risk threshold `> 0.35`, `E_road`), paired with a bounded action-conditioned semantic residual (`PC-Latent`) trained via counterfactual hard negatives.
+## Method (as implemented, main path)
 
-## Quickstart
+1. **Frozen depth:** `Depth-Anything-V2-Metric-Outdoor-Small` on 3 front cameras at t=0.
+2. **BEV lifting:** depth scale calibrated from the camera height on the ground plane; 80×80 grid at 0.5 m (x ∈ [−5, 35] m); obstacle channel z ∈ [0.40, 2.50] m (everything above the ground band, incl. curbs and barriers), ground channel z ∈ [−0.45, 0.35] m; camera-visibility mask.
+3. **Candidates:** the frozen planner's trajectory + 32 corridor variants (never faster than the base), distance-based prior.
+4. **Verifier (`static_3d` + `physics_only`):** `S = prior − 2.0·E_obs − 1.0·E_road` with fixed defaults; argmax.
+
+Learned 4D forecasters (`full_4d`, `flow_4d` on frozen V-JEPA 2 tokens) and the semantic branch remain in the code for the analysis; they are not part of the main method.
+
+## Results so far (navhard two-stage, frozen LTF base)
+
+| Variant | EPDMS | Δ vs base (95% CI, 225 groups) |
+| --- | ---: | --- |
+| LTF base | 25.12 | — (matches published LTF) |
+| **+ dense static geometry (current candidate set)** | **30.02** | **+4.90 [+2.12, +7.63]** |
+| + GT-velocity oracle (privileged) | 28.92 | +3.79 [+1.38, +6.21]; vs static −1.10 [−2.55, +0.19] |
+| + GT-box oracle (privileged, confounded) | 24.94 | −0.18 [−1.50, +1.23] |
+| + learned free-form 4D (old candidate set) | 19.91 | −5.21 [−8.07, −2.35] |
+
+Open: two-frame comfort drops ~12 points; the candidate set was chosen after inspecting navhard round 1, so gains must be confirmed on HUGSIM. Next: the frozen verifier on Drive-JEPA.
+
+## Pipeline
+
 ```bash
-# 1. Run full unit & NAVSIM adapter test suite
-.venv/bin/pytest -v tests/
+# Tests
+.venv/bin/pytest -q tests/
 
-# 2. Stage 0 (Smoke Test): Synthetic dynamic-traffic & nuScenes-mini (10 scenes)
-.venv/bin/python scripts/run_ablations.py --dataset synthetic --epochs 15 --device auto
-.venv/bin/python scripts/download_nuscenes_mini.py --output-dir data/nuscenes-mini
-.venv/bin/python scripts/extract_cache.py --dataroot data/nuscenes-mini --cache-dir data/cache/nuscenes_mini --val-scenes 2 --encoder vjepa2 --device auto
-.venv/bin/python scripts/run_ablations.py --dataset nuscenes_cache --cache-dir data/cache/nuscenes_mini --epochs 25 --batch-size 16 --device auto
+# navhard two-stage (Phase 1 and 3 run in the NAVSIM env from scripts/setup_navsim_colab.sh)
+python scripts/navsim_dump_inputs_and_ltf.py --ltf-checkpoint checkpoints/ltf_seed_0.ckpt \
+  --split navhard_two_stage --output-dir outputs/navhard_flow
+python scripts/rerank_navhard_with_geoverify4d.py --config configs/navsim_v2.yaml \
+  --checkpoint <any checkpoint, only needed for learned variants> --variants ltf_base ltf_static3d \
+  --manifest outputs/navhard_flow/navhard_manifest.pt --bev-cache-dir outputs/navhard_flow/bev_cache --output-dir outputs/navhard_flow
+python scripts/score_navhard_submissions.py --work-dir outputs/navhard_flow \
+  --metric-cache-path <navhard_metric_cache> --split navhard_two_stage --variants ltf_base ltf_static3d
 
-# 3. Stage 1 (Paper Pretraining): Full nuScenes v1.0-trainval (700 train / 150 val scenes)
-#    Use --version v1.0-trainval after extracting full nuScenes blobs to data/nuscenes/
-# .venv/bin/python scripts/extract_cache.py --dataroot data/nuscenes --version v1.0-trainval --cache-dir data/cache/nuscenes_full --encoder vjepa2 --device auto
-# .venv/bin/python scripts/train.py --config configs/default.yaml --dataset nuscenes_cache --cache-dir data/cache/nuscenes_full --epochs 30 --batch-size 32 --output-dir checkpoints/nuscenes_full
+# Privileged oracle analysis (diagnostic only)
+python scripts/eval_navhard_oracle4d.py --metric-cache-path <navhard_metric_cache> --output-dir outputs/navhard_oracle
 
-# 4. Stage 2 (Main Pseudo-Closed-Loop Eval): NAVSIM v2 (navtest / navhard_two_stage)
-# .venv/bin/python scripts/eval_navsim_v2.py --split navhard_two_stage --checkpoint checkpoints/nuscenes_full/checkpoint.pt
+# Learned-4D analysis on nuScenes (not part of the main method)
+python scripts/train.py --config configs/default.yaml --dataset nuscenes_cache \
+  --cache-dir data/cache/nuscenes_trainval_h8 --meta-dir /content/nuscenes_meta --version v1.0-trainval \
+  --forecaster-mode flow_4d --epochs 30 --batch-size 32 --device auto --output-dir checkpoints/geoverify4d_flow_h8
+python scripts/eval_nuscenes_flow.py --config configs/default.yaml --cache-dir data/cache/nuscenes_trainval_h8 \
+  --meta-dir /content/nuscenes_meta --version v1.0-trainval --bootstrap-samples 1000 \
+  --checkpoints Flow4D_VJEPA2=checkpoints/geoverify4d_flow_h8/checkpoint.pt --output outputs/nuscenes_flow_eval.json
 ```
 
-See [wm_ad.ipynb](wm_ad.ipynb) (synced with Google Drive at `My Drive/4D-GeoVerify/wm_ad.ipynb`) for 1-click Colab GPU execution.
+Colab: [wm_ad_pro.ipynb](wm_ad_pro.ipynb) pulls code from GitHub, so commit and push before running.
+
+## Data rules
+
+Never tune on `navhard_two_stage`, `navtest`, `warmup_two_stage` (contained in navhard) or `navmini` (shares logs with navhard). `navtrain` is log-disjoint from both test splits and is the only NAVSIM source for a dev split. HUGSIM is the held-out test. Record the commit hash with every result.
