@@ -301,6 +301,7 @@ def fuse_multiframe_ego_bevs(
     num = np.zeros((2, nx, ny), dtype=np.float32)
     den = np.zeros((nx, ny), dtype=np.float32)
     vis_union = np.zeros((nx, ny), dtype=np.float32)
+    vis_t0 = np.zeros((nx, ny), dtype=np.float32)
     bev_t0 = np.zeros((2, nx, ny), dtype=np.float32)
 
     for k in range(n_frames):
@@ -329,8 +330,14 @@ def fuse_multiframe_ego_bevs(
         vis_union = np.maximum(vis_union, vis_k)
         if k == n_frames - 1:
             bev_t0 = bev_k
+            vis_t0 = vis_k
 
-    bev_fused = np.where(den[None, :, :] > 1e-6, num / np.maximum(den[None, :, :], 1e-6), 0.0)
+    bev_hist_avg = np.where(den[None, :, :] > 1e-6, num / np.maximum(den[None, :, :], 1e-6), 0.0)
+    # Safety invariant: preserve unattenuated t=0 obstacles everywhere t=0 is visible;
+    # only fill t=0 blind spots/occlusions from historical frames.
+    obs_fused = np.where(vis_t0 >= 0.5, bev_t0[0], bev_hist_avg[0])
+    gnd_fused = bev_hist_avg[1]
+    bev_fused = np.stack([obs_fused, gnd_fused], axis=0)
     return bev_fused.astype(np.float32), vis_union.astype(np.float32), bev_t0.astype(np.float32)
 
 

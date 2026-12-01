@@ -13,7 +13,7 @@ bev:
   ego_length: 5.176
   ego_width: 2.297
   ego_center_offset_x: 1.461
-  safety_margin: 0.25
+  safety_margin: 0.35
   front_cameras:
     - CAM_L0
     - CAM_F0

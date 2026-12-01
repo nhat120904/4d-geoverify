@@ -221,19 +221,24 @@ def _resolve_base_poses(
 def build_variant_specs(
     planner_name: str,
     prior_sigma: float,
-    smooth_prior_sigma: float,
     selected_variants: Optional[Sequence[str]] = None,
 ) -> List[Tuple[str, Optional[str], float]]:
     p = planner_name.strip()
+    # Frozen v1.1 default comparison: pre-registered base vs single_calib ONLY
+    # (no model selection across multiple variants on test).
+    default_specs: List[Tuple[str, Optional[str], float]] = [
+        (f"{p}_base", None, float(prior_sigma)),
+        (f"{p}_3d_single_calib", "bev_single_calib_u8", float(prior_sigma)),
+    ]
+    if not selected_variants:
+        return default_specs
+
     all_specs: List[Tuple[str, Optional[str], float]] = [
         (f"{p}_base", None, float(prior_sigma)),
         (f"{p}_3d_single_nocalib", "bev_single_nocalib_u8", float(prior_sigma)),
         (f"{p}_3d_single_calib", "bev_single_calib_u8", float(prior_sigma)),
         (f"{p}_3d_multiframe", "bev_mf_calib_u8", float(prior_sigma)),
-        (f"{p}_3d_multiframe_smooth", "bev_mf_calib_u8", float(smooth_prior_sigma)),
     ]
-    if not selected_variants:
-        return all_specs
     wanted = set(selected_variants)
     filtered = [s for s in all_specs if s[0] in wanted]
     if not filtered:
@@ -243,14 +248,37 @@ def build_variant_specs(
     return filtered
 
 
+def _load_legacy_bev_lookup(legacy_dir: Path, manifest: List[dict]) -> Dict[Tuple[str, str], torch.Tensor]:
+    shards = sorted(legacy_dir.glob("shard_*.pt"))
+    if not shards:
+        raise FileNotFoundError(f"No legacy shard_*.pt files found in {legacy_dir}")
+    lookup: Dict[Tuple[str, str], torch.Tensor] = {}
+    for sp in shards:
+        payload = torch.load(sp, map_location="cpu", weights_only=False)
+        bev_u8 = payload["bev_t0_u8"]
+        for i, key in enumerate(payload["keys"]):
+            lookup[(str(key[0]), str(key[1]))] = bev_u8[i]
+    for it in manifest:
+        k = (str(it["stage"]), str(it["token"]))
+        if k not in lookup:
+            raise KeyError(f"Legacy BEV cache {legacy_dir} is missing token {k}")
+    return lookup
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Plug-and-play multi-frame calibrated 3D geometric verification for NAVSIM v2"
+        description="Plug-and-play calibrated 3D geometric verification for NAVSIM v2"
     )
     parser.add_argument("--config", type=str, default="configs/navsim_v2.yaml")
     parser.add_argument("--manifest", type=str, default="outputs/navhard/navhard_manifest.pt")
     parser.add_argument("--output-dir", type=str, default="outputs/navhard_3dmf")
     parser.add_argument("--bev-cache-dir", type=str, default=None)
+    parser.add_argument(
+        "--legacy-bev-cache-dir",
+        type=str,
+        default=None,
+        help="Optional existing bev_t0_u8 cache dir (reused directly for *_base / *_3d_single_calib without recomputing depth)",
+    )
     parser.add_argument("--planner-name", type=str, default="ltf")
     parser.add_argument("--base-poses-pkl", type=str, default=None)
     parser.add_argument("--variants", nargs="*", default=None)
@@ -262,7 +290,6 @@ def main() -> None:
     parser.add_argument("--prefetch-workers", type=int, default=4)
     parser.add_argument("--rerank-batch-size", type=int, default=32)
     parser.add_argument("--prior-sigma", type=float, default=2.5)
-    parser.add_argument("--smooth-prior-sigma", type=float, default=1.0)
     parser.add_argument("--allow-legacy-manifest", action="store_true")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--use-mock-encoders", action="store_true")
@@ -277,19 +304,34 @@ def main() -> None:
     cfg = GeoVerifyConfig.from_yaml(args.config)
     manifest: List[dict] = torch.load(args.manifest, map_location="cpu", weights_only=False)
 
-    if manifest and "ego_poses" not in manifest[0] and not args.allow_legacy_manifest and not args.use_mock_encoders:
-        raise ValueError(
-            f"Stale manifest {args.manifest} is missing 'ego_poses'. "
-            "Re-run Phase 1 (scripts/navsim_dump_inputs_and_ltf.py) to include ego_poses + wrapped yaw_rate."
-        )
-
     base_poses_map = _resolve_base_poses(manifest, args.base_poses_pkl)
     variant_specs = build_variant_specs(
         planner_name=args.planner_name,
         prior_sigma=args.prior_sigma,
-        smooth_prior_sigma=args.smooth_prior_sigma,
         selected_variants=args.variants,
     )
+    needed_bev_keys = {bk for _, bk, _ in variant_specs if bk is not None}
+
+    legacy_lookup: Optional[Dict[Tuple[str, str], torch.Tensor]] = None
+    if args.legacy_bev_cache_dir:
+        unsupported = needed_bev_keys - {"bev_single_calib_u8"}
+        if unsupported:
+            raise ValueError(
+                f"--legacy-bev-cache-dir only contains bev_t0_u8 (single_calib), "
+                f"cannot supply {sorted(unsupported)}"
+            )
+        legacy_lookup = _load_legacy_bev_lookup(Path(args.legacy_bev_cache_dir), manifest)
+        print(f"[verify3d] Reusing legacy single_calib BEV cache from {args.legacy_bev_cache_dir} ({len(legacy_lookup)} tokens)")
+    elif (
+        manifest
+        and "ego_poses" not in manifest[0]
+        and not args.allow_legacy_manifest
+        and not args.use_mock_encoders
+    ):
+        raise ValueError(
+            f"Stale manifest {args.manifest} is missing 'ego_poses'. "
+            "Either pass --legacy-bev-cache-dir for frozen single_calib or re-run Phase 1 to dump ego_poses."
+        )
 
     stages = list(dict.fromkeys(str(it["stage"]) for it in manifest))
     poses_by_variant: Dict[str, Dict[str, Dict[str, np.ndarray]]] = {
@@ -317,7 +359,7 @@ def main() -> None:
 
     print(
         f"[verify3d] planner={args.planner_name} | variants={[v[0] for v in variant_specs]} "
-        f"| decay={args.decay} | stride={args.stride} | ego_center_offset_x={cfg.bev.ego_center_offset_x}"
+        f"| safety_margin={cfg.bev.safety_margin} | ego_center_offset_x={cfg.bev.ego_center_offset_x}"
     )
 
     shard_size = max(1, int(args.shard_size))
@@ -329,7 +371,11 @@ def main() -> None:
         expected_keys = [(str(it["stage"]), str(it["token"])) for it in shard_items]
         shard_p = cache_dir / f"shard_{shard_idx:03d}.pt"
 
-        if _is_valid_shard(shard_p, expected_keys, decay=args.decay, stride=args.stride):
+        if legacy_lookup is not None:
+            shard_data = {
+                "bev_single_calib_u8": torch.stack([legacy_lookup[k] for k in expected_keys], dim=0)
+            }
+        elif _is_valid_shard(shard_p, expected_keys, decay=args.decay, stride=args.stride):
             shard_data = torch.load(shard_p, map_location="cpu", weights_only=False)
         else:
             shard_data = _compute_shard_bevs(
