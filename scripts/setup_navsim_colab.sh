@@ -56,6 +56,7 @@ else
   echo "[skip] Maps already extracted at ${DATASET_DIR}/maps"
 fi
 
+if [ "${SKIP_NAVHARD_DATA:-0}" != "1" ]; then
 echo "=== [4/6] Downloading/Restoring navhard_two_stage Stage-2 (~39 GB) via ${PERSIST_ARCHIVES_DIR} ==="
 NAVHARD_DIR="${DATASET_DIR}/navhard_two_stage"
 mkdir -p "${NAVHARD_DIR}"
@@ -152,6 +153,9 @@ print('Saved LTF checkpoint to ${REPO_ROOT}/checkpoints/ltf_seed_0.ckpt')
 "
 else
   echo "[skip] LTF checkpoint already exists at ${REPO_ROOT}/checkpoints/ltf_seed_0.ckpt"
+fi
+else
+  echo "[skip] SKIP_NAVHARD_DATA=1 -> skipping navhard_two_stage downloads & LTF checkpoint"
 fi
 
 echo "=== Verifying navsim import ==="

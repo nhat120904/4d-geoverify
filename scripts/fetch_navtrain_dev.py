@@ -183,7 +183,7 @@ def _extract_selected_logs_from_meta(
     members_file = tmp_dir / "members.txt"
     members_file.write_text("\n".join(wanted_members) + "\n", encoding="utf-8")
     try:
-        subprocess.check_call(["tar", "-xzf", str(meta_tgz), "-T", str(members_file), "-C", str(tmp_dir)])
+        subprocess.check_call(["tar", "-xzf", str(meta_tgz), "-C", str(tmp_dir), "-T", str(members_file)])
         for pkl_p in tmp_dir.rglob("*.pkl"):
             if pkl_p.stem in missing:
                 shutil.move(str(pkl_p), str(logs_dir / f"{pkl_p.stem}.pkl"))
@@ -228,7 +228,7 @@ def _extract_needed_jpegs_from_shard(
     members_file.write_text("\n".join(rel_lookup.keys()) + "\n", encoding="utf-8")
     copied = 0
     try:
-        subprocess.check_call(["tar", "-xzf", str(shard_tgz), "-T", str(members_file), "-C", str(tmp_dir)])
+        subprocess.check_call(["tar", "-xzf", str(shard_tgz), "-C", str(tmp_dir), "-T", str(members_file)])
         for member, rel in rel_lookup.items():
             src = tmp_dir / member
             if src.is_file():
