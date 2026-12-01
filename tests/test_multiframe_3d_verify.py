@@ -22,7 +22,7 @@ from geoverify4d.geometry.lifting import (
     splat_points_to_height_stratified_bev,
 )
 from geoverify4d.models.verifier import GeoEnergyVerifier4D
-from scripts.navsim_dump_drive_jepa import ensure_cam_b0_placeholder
+from scripts.navsim_dump_drive_jepa import ensure_cam_b0_placeholder, patch_scene_metadata_compat
 
 
 def _render_world_scene_depth(
@@ -447,3 +447,21 @@ def test_ensure_cam_b0_placeholder():
     assert ai.cameras[1].cam_b0.image.shape == (1080, 1920, 3)
     assert np.array_equal(ai.cameras[2].cam_b0.image, existing_img)
     assert ai.cameras[2].cam_b0.intrinsics[0, 0] == 2.0
+
+
+def test_patch_scene_metadata_compat():
+    @dataclass
+    class _OldSceneMetadata:
+        log_name: str
+        corresponding_orignal_scene: Optional[str] = None
+
+    patch_scene_metadata_compat(_OldSceneMetadata)
+    patch_scene_metadata_compat(_OldSceneMetadata)  # idempotent
+
+    obj = _OldSceneMetadata(
+        log_name="log_0",
+        corresponding_original_scene="tok_123",
+        some_future_field=99,
+    )
+    assert obj.log_name == "log_0"
+    assert obj.corresponding_orignal_scene == "tok_123"

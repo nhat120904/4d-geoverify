@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import fields
+import functools
 import os
 import pickle
 import sys
@@ -13,6 +15,27 @@ import numpy as np
 import torch
 import yaml
 from tqdm import tqdm
+
+
+def patch_scene_metadata_compat(scene_metadata_cls: type) -> None:
+    """Fix the `corresponding_orignal_scene` typo in older NAVSIM v2 forks idempotently."""
+    if getattr(scene_metadata_cls, "_geoverify_compat_patched", False):
+        return
+    valid_fields = {f.name for f in fields(scene_metadata_cls)}
+    if "corresponding_original_scene" in valid_fields:
+        return
+
+    orig_init = scene_metadata_cls.__init__
+
+    @functools.wraps(orig_init)
+    def _compat_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        if "corresponding_original_scene" in kwargs and "corresponding_orignal_scene" in valid_fields:
+            kwargs.setdefault("corresponding_orignal_scene", kwargs.pop("corresponding_original_scene"))
+        filtered_kwargs = {k: v for k, v in kwargs.items() if k in valid_fields}
+        orig_init(self, *args, **filtered_kwargs)
+
+    scene_metadata_cls.__init__ = _compat_init
+    scene_metadata_cls._geoverify_compat_patched = True
 
 
 def ensure_cam_b0_placeholder(agent_input: Any) -> Any:
@@ -171,8 +194,10 @@ def main() -> None:
 
     from navsim.agents.drive_jepa_perception_based.drive_jepa_agent import DriveJEPAAgent
     from navsim.agents.drive_jepa_perception_based.drive_jepa_config import DriveJEPAConfig
-    from navsim.common.dataclasses import SceneFilter, SensorConfig
+    from navsim.common.dataclasses import SceneFilter, SceneMetadata, SensorConfig
     from navsim.common.dataloader import SceneLoader
+
+    patch_scene_metadata_compat(SceneMetadata)
 
     cfg = DriveJEPAConfig(latent=False)
     agent = DriveJEPAAgent(config=cfg, lr=1e-4, checkpoint_path=str(ckpt_path))
