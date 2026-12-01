@@ -237,6 +237,103 @@ def compute_multiview_visibility_mask(
     return vis
 
 
+def se2_pose_to_matrix(pose_xyh: Sequence[float]) -> np.ndarray:
+    """Convert an SE(2) pose [x, y, heading_rad] into a 4x4 float32 rigid transform matrix."""
+    x, y, yaw = float(pose_xyh[0]), float(pose_xyh[1]), float(pose_xyh[2])
+    c, s = float(np.cos(yaw)), float(np.sin(yaw))
+    T = np.eye(4, dtype=np.float32)
+    T[0, 0], T[0, 1], T[0, 3] = c, -s, x
+    T[1, 0], T[1, 1], T[1, 3] = s, c, y
+    return T
+
+
+def relative_se2_transforms_to_last(ego_poses: np.ndarray) -> list[np.ndarray]:
+    """Compute rigid transforms mapping each frame's ego coordinates into the last frame (t=0).
+
+    Invariant to any global SE(2) offset or rotation applied uniformly to `ego_poses`.
+    """
+    poses = np.asarray(ego_poses, dtype=np.float32)
+    if poses.ndim != 2 or poses.shape[0] < 1 or poses.shape[1] < 3:
+        raise ValueError(f"Expected ego_poses of shape (T, >=3), got {poses.shape}")
+    T_ref_inv = np.linalg.inv(se2_pose_to_matrix(poses[-1])).astype(np.float32)
+    transforms: list[np.ndarray] = []
+    for idx in range(len(poses)):
+        if idx == len(poses) - 1:
+            transforms.append(np.eye(4, dtype=np.float32))
+        else:
+            transforms.append((T_ref_inv @ se2_pose_to_matrix(poses[idx])).astype(np.float32))
+    return transforms
+
+
+def fuse_multiframe_ego_bevs(
+    depth_frames: Sequence[Sequence[np.ndarray]],
+    Ks: Sequence[np.ndarray],
+    T_c2es: Sequence[np.ndarray],
+    img_hws: Sequence[Tuple[int, int]],
+    ego_poses: np.ndarray,
+    bev_cfg: BEVConfig,
+    decay: float = 0.45,
+    stride: int = 3,
+    calibrate_ground: bool = True,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fuse chronological multi-frame calibrated 3D depth BEVs into the current (t=0) ego frame.
+
+    Each frame k is lifted into its own ego frame, splatted directly into t=0 BEV coordinates
+    via exact SE(2) rigid alignment (no bilinear grid blur), and combined using visibility-weighted
+    recency averaging so static structures denoise, moving ghosts clear, and blind spots fill.
+
+    Returns:
+        bev_fused: (2, Nx, Ny) fused [obs, gnd] probabilities in [0, 1].
+        vis_union: (Nx, Ny) union of multi-frame BEV visibility masks in [0, 1].
+        bev_t0:    (2, Nx, Ny) single-frame calibrated BEV at t=0.
+    """
+    n_frames = len(depth_frames)
+    if n_frames < 1:
+        raise ValueError("depth_frames must contain at least 1 chronological frame")
+    poses_arr = np.asarray(ego_poses, dtype=np.float32)
+    if len(poses_arr) != n_frames:
+        raise ValueError(
+            f"Length mismatch: len(ego_poses)={len(poses_arr)} != len(depth_frames)={n_frames}"
+        )
+
+    transforms = relative_se2_transforms_to_last(poses_arr)
+    nx, ny = bev_cfg.nx, bev_cfg.ny
+    num = np.zeros((2, nx, ny), dtype=np.float32)
+    den = np.zeros((nx, ny), dtype=np.float32)
+    vis_union = np.zeros((nx, ny), dtype=np.float32)
+    bev_t0 = np.zeros((2, nx, ny), dtype=np.float32)
+
+    for k in range(n_frames):
+        w_k = float(decay) ** (n_frames - 1 - k)
+        T_k = transforms[k]
+        pts_k, _ = lift_multiview_depth_to_ego_points(
+            depth_frames[k],
+            Ks,
+            T_c2es,
+            min_depth=bev_cfg.min_depth,
+            max_depth=bev_cfg.max_depth,
+            stride=stride,
+            calibrate_ground=calibrate_ground,
+        )
+        bev_k, _ = splat_points_to_height_stratified_bev(pts_k, bev_cfg, T_src_to_ref=T_k)
+        vis_k = compute_multiview_visibility_mask(
+            bev_cfg,
+            Ks,
+            T_c2es,
+            img_hws,
+            T_cam_ego_to_ref=None if k == n_frames - 1 else T_k,
+            obs_bev_ref=bev_k[0],
+        )
+        num += (w_k * vis_k)[None, :, :] * bev_k
+        den += w_k * vis_k
+        vis_union = np.maximum(vis_union, vis_k)
+        if k == n_frames - 1:
+            bev_t0 = bev_k
+
+    bev_fused = np.where(den[None, :, :] > 1e-6, num / np.maximum(den[None, :, :], 1e-6), 0.0)
+    return bev_fused.astype(np.float32), vis_union.astype(np.float32), bev_t0.astype(np.float32)
+
+
 def ego_footprint_sample_points(
     trajectories: torch.Tensor,
     ego_length: float = 4.5,
@@ -244,11 +341,13 @@ def ego_footprint_sample_points(
     safety_margin: float = 0.35,
     n_l: int = 5,
     n_w: int = 3,
+    center_offset_x: float = 0.0,
 ) -> torch.Tensor:
     """Return differentiable world-frame (x, y) sample points covering the ego bounding box.
 
     Args:
         trajectories: (..., H, 3) with [x, y, heading_rad]
+        center_offset_x: longitudinal offset from trajectory origin (rear axle) to box center (m).
     Returns:
         sample_points: (..., H, n_l * n_w, 2)
     """
@@ -258,7 +357,7 @@ def ego_footprint_sample_points(
     half_l = 0.5 * ego_length + safety_margin
     half_w = 0.5 * ego_width + safety_margin
 
-    ls = torch.linspace(-half_l, half_l, n_l, device=device, dtype=dtype)
+    ls = torch.linspace(-half_l + center_offset_x, half_l + center_offset_x, n_l, device=device, dtype=dtype)
     ws = torch.linspace(-half_w, half_w, n_w, device=device, dtype=dtype)
     gl, gw = torch.meshgrid(ls, ws, indexing="ij")
     local_pts = torch.stack([gl.reshape(-1), gw.reshape(-1)], dim=-1)  # (K, 2)

@@ -109,6 +109,7 @@ class GeoEnergyVerifier4D(nn.Module):
             ego_length=self.bev_cfg.ego_length,
             ego_width=self.bev_cfg.ego_width,
             safety_margin=self.bev_cfg.safety_margin,
+            center_offset_x=self.bev_cfg.ego_center_offset_x,
         )  # (B, M, H, P, 2)
         P = pts.shape[-2]
 

@@ -10,9 +10,10 @@ bev:
   ground_z_max: 0.35
   min_depth: 1.5
   max_depth: 35.0
-  ego_length: 5.18
-  ego_width: 2.30
-  safety_margin: 0.35
+  ego_length: 5.176
+  ego_width: 2.297
+  ego_center_offset_x: 1.461
+  safety_margin: 0.25
   front_cameras:
     - CAM_L0
     - CAM_F0

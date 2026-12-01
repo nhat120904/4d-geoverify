@@ -33,6 +33,7 @@ class BEVConfig:
 
     ego_length: float = 4.5
     ego_width: float = 2.0
+    ego_center_offset_x: float = 0.0
     safety_margin: float = 0.35
 
     front_cameras: Tuple[str, ...] = (
