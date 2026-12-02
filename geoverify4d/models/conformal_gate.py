@@ -17,6 +17,9 @@ class ConformalGateConfig:
     w_obs: float = 0.25
     alpha: float = 0.05
     loss_upper_bound: float = 1.0
+    use_uncertainty_modulation: bool = True
+    u_gate_center: float = 0.20
+    u_gate_temp: float = 0.05
 
 
 @dataclass
@@ -66,9 +69,18 @@ class SplitConformalGate:
         e_obs: np.ndarray,
     ) -> np.ndarray:
         """Compute standardized composite nonconformity risk score r(x)."""
-        z_plan = (np.asarray(u_plan, dtype=np.float64) - self.means["u_plan"]) / self.stds["u_plan"]
+        u_arr = np.asarray(u_plan, dtype=np.float64)
+        z_plan = (u_arr - self.means["u_plan"]) / self.stds["u_plan"]
         z_off = (np.asarray(e_offroad, dtype=np.float64) - self.means["e_offroad"]) / self.stds["e_offroad"]
         z_obs = (np.asarray(e_obs, dtype=np.float64) - self.means["e_obs"]) / self.stds["e_obs"]
+        if self.cfg.use_uncertainty_modulation:
+            # Suppress monocular 3D outliers on confident in-distribution frames while staying monotone in (u_plan, e_off, e_obs).
+            logit = np.clip((u_arr - float(self.cfg.u_gate_center)) / max(float(self.cfg.u_gate_temp), 1e-4), -30.0, 30.0)
+            g = 1.0 / (1.0 + np.exp(-logit))
+            return float(self.cfg.w_plan) * z_plan + g * (
+                float(self.cfg.w_offroad) * np.maximum(0.0, z_off)
+                + float(self.cfg.w_obs) * np.maximum(0.0, z_obs)
+            )
         return (
             float(self.cfg.w_plan) * z_plan
             + float(self.cfg.w_offroad) * z_off

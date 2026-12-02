@@ -22,6 +22,7 @@ from geoverify4d.models.conformal_gate import (
 from geoverify4d.models.recovery_cem import (
     RecoveryCEMConfig,
     TrustModulatedCEMRecovery,
+    _apply_smooth_residual_basis,
     compute_temporal_ec_cost,
 )
 from geoverify4d.models.verifier import compute_semantic_bev_energies
@@ -219,3 +220,30 @@ def test_cem_gate_protection_and_temporal_ec_anchor():
     ec_cost_with = compute_temporal_ec_cost(res_ec["trajectory"][1:2].unsqueeze(1), prev_plan[1:2]).item()
     ec_cost_without = compute_temporal_ec_cost(res_no_ec["trajectory"][1:2].unsqueeze(1), prev_plan[1:2]).item()
     assert ec_cost_with < ec_cost_without
+
+
+def test_conformal_gate_uncertainty_modulation_blocks_confident_outlier():
+    gate = SplitConformalGate(ConformalGateConfig(use_uncertainty_modulation=True, u_gate_center=0.20, u_gate_temp=0.05))
+    u_cal = np.array([0.02, 0.10, 0.30, 0.60], dtype=np.float64)
+    e_off_cal = np.array([0.1, 0.2, 0.8, 1.5], dtype=np.float64)
+    e_obs_cal = np.array([0.05, 0.1, 0.4, 0.8], dtype=np.float64)
+    gate.fit_normalizer(u_cal, e_off_cal, e_obs_cal)
+
+    # Confident ID outlier (u_plan=0.01, high e_offroad=3.0) vs uncertain OOD frame (u_plan=0.55, moderate e_offroad=1.2)
+    r = gate.compute_risk_scores(
+        u_plan=np.array([0.01, 0.55]),
+        e_offroad=np.array([3.0, 1.2]),
+        e_obs=np.array([0.0, 0.0]),
+    )
+    assert float(r[0]) < float(r[1])
+
+
+def test_cem_trust_region_bounds_displacement():
+    anchor = torch.zeros(1, 8, 3)
+    anchor[0, :, 0] = torch.linspace(2.0, 16.0, 8)
+    z = torch.full((1, 4, 6), 50.0)
+    z[0, 1] = -50.0
+    trajs = _apply_smooth_residual_basis(anchor, z, max_lon_dev=4.0, max_lat_dev=2.5)
+    delta = trajs[0, :, :, :2] - anchor[0:1, :, :2]
+    assert delta[..., 0].abs().max().item() <= 4.0 + 1e-5
+    assert delta[..., 1].abs().max().item() <= 2.5 + 1e-5

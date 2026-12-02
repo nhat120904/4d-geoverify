@@ -37,7 +37,9 @@ class RecoveryCEMConfig:
     w_lane: float = 0.4
     w_comfort: float = 0.35
     w_ec: float = 0.50
-    w_anchor: float = 0.08
+    w_anchor: float = 0.15
+    max_lon_dev: float = 4.5
+    max_lat_dev: float = 3.5
 
     # Kinematic comfort limits matching realistic passenger vehicle dynamics
     max_lon_accel: float = 4.0
@@ -52,12 +54,19 @@ def _polynomial_basis(horizon: int, device: torch.device, dtype: torch.dtype) ->
     return torch.stack([s, s * s, s * s * s], dim=-1)  # (H, 3)
 
 
-def _apply_smooth_residual_basis(anchor: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
-    """Apply smooth 6D polynomial residuals [lon(3), lat(3)] relative to anchor trajectory.
+def _apply_smooth_residual_basis(
+    anchor: torch.Tensor,
+    z: torch.Tensor,
+    max_lon_dev: float = 4.5,
+    max_lat_dev: float = 3.5,
+) -> torch.Tensor:
+    """Apply smoothly bounded 6D polynomial residuals [lon(3), lat(3)] relative to anchor trajectory.
 
     Args:
         anchor: (B, H, 3)
         z:      (B, K, 6)
+        max_lon_dev: Smooth tanh bound (meters) on longitudinal displacement.
+        max_lat_dev: Smooth tanh bound (meters) on lateral displacement.
     Returns:
         trajs:  (B, K, H, 3) with kinematically consistent headings.
     """
@@ -65,8 +74,12 @@ def _apply_smooth_residual_basis(anchor: torch.Tensor, z: torch.Tensor) -> torch
     K = z.shape[1]
     basis = _polynomial_basis(H, anchor.device, anchor.dtype)  # (H, 3)
 
-    d_lon = torch.einsum("bkd,hd->bkh", z[..., :3], basis)  # (B, K, H)
-    d_lat = torch.einsum("bkd,hd->bkh", z[..., 3:], basis)  # (B, K, H)
+    d_lon_raw = torch.einsum("bkd,hd->bkh", z[..., :3], basis)  # (B, K, H)
+    d_lat_raw = torch.einsum("bkd,hd->bkh", z[..., 3:], basis)  # (B, K, H)
+    lon_cap = max(float(max_lon_dev), 1e-4)
+    lat_cap = max(float(max_lat_dev), 1e-4)
+    d_lon = lon_cap * torch.tanh(d_lon_raw / lon_cap)
+    d_lat = lat_cap * torch.tanh(d_lat_raw / lat_cap)
 
     anchor_xy = anchor[:, :, :2].unsqueeze(1).expand(B, K, H, 2)
     anchor_yaw = anchor[:, :, 2].unsqueeze(1).expand(B, K, H)
@@ -356,7 +369,9 @@ class TrustModulatedCEMRecovery:
         for it in range(max(1, cfg.num_iterations)):
             eps = torch.randn((B_act, cfg.num_samples, 6), generator=gen, device=gen.device, dtype=dtype).to(device)
             z_cem = mu.unsqueeze(1) + eps * std.unsqueeze(1)
-            cem_trajs = _apply_smooth_residual_basis(a_anchor, z_cem)
+            cem_trajs = _apply_smooth_residual_basis(
+                a_anchor, z_cem, max_lon_dev=cfg.max_lon_dev, max_lat_dev=cfg.max_lat_dev
+            )
 
             if it == 0:
                 pool_z = torch.cat([z_props, z_cem], dim=1)
@@ -388,7 +403,9 @@ class TrustModulatedCEMRecovery:
             best_seen_traj = torch.where(improved.view(B_act, 1, 1), iter_best_traj, best_seen_traj)
 
         # Evaluate final CEM mean trajectory alongside best_seen
-        mu_traj = _apply_smooth_residual_basis(a_anchor, mu.unsqueeze(1))
+        mu_traj = _apply_smooth_residual_basis(
+            a_anchor, mu.unsqueeze(1), max_lon_dev=cfg.max_lon_dev, max_lat_dev=cfg.max_lat_dev
+        )
         mu_obj, mu_phys = self._eval_candidates(
             mu_traj, a_anchor, a_props, a_pscores, a_bev, bev_cfg, a_trust, ablation_mode, a_scorer, a_prev
         )

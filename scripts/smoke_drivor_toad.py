@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import pickle
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -23,50 +25,99 @@ from geoverify4d.models.verifier import compute_semantic_bev_energies
 
 
 def _probe_drivor_toad(toad_root: Optional[Path], ckpt_dir: Optional[Path]) -> Dict[str, Any]:
+    portable_root = (toad_root / "drivor_cem_portable") if toad_root else None
+    ckpt_p = (ckpt_dir / "nav2_30_epochs_with_134k_simscale_85ktrain_54.6.pth") if ckpt_dir else None
+    dino_dir = (ckpt_dir / "vit_small_patch14_reg4_dinov2.lvd142m") if ckpt_dir else None
     info: Dict[str, Any] = {
         "toad_root_exists": bool(toad_root and toad_root.is_dir()),
+        "portable_root_exists": bool(portable_root and portable_root.is_dir()),
         "ckpt_dir_exists": bool(ckpt_dir and ckpt_dir.is_dir()),
-        "drivor_ckpt_found": False,
-        "dinov2_found": False,
+        "drivor_ckpt_found": bool(ckpt_p and ckpt_p.is_file()),
+        "dinov2_found": bool(
+            dino_dir and ((dino_dir / "model.safetensors").is_file() or (dino_dir / "pytorch_model.bin").is_file())
+        ),
         "portable_module": None,
         "model_loaded": False,
         "load_error": None,
     }
-    if ckpt_dir and ckpt_dir.is_dir():
-        ckpt_p = ckpt_dir / "nav2_30_epochs_with_134k_simscale_85ktrain_54.6.pth"
-        dino_dir = ckpt_dir / "vit_small_patch14_reg4_dinov2.lvd142m"
-        info["drivor_ckpt_found"] = ckpt_p.is_file()
-        info["dinov2_found"] = (dino_dir / "model.safetensors").is_file() or (dino_dir / "pytorch_model.bin").is_file()
-
-    if not toad_root or not toad_root.is_dir():
+    if not info["portable_root_exists"]:
+        if info["toad_root_exists"]:
+            info["load_error"] = f"Missing drivor_cem_portable under {toad_root}"
         return info
 
-    candidates = [
-        toad_root / "drivor_cem_portable",
-        toad_root,
-    ]
-    for root in candidates:
-        if str(root) not in sys.path:
-            sys.path.insert(0, str(root))
+    dino_weights = ""
+    if dino_dir:
+        if (dino_dir / "model.safetensors").is_file():
+            dino_weights = str((dino_dir / "model.safetensors").resolve())
+        elif (dino_dir / "pytorch_model.bin").is_file():
+            dino_weights = str((dino_dir / "pytorch_model.bin").resolve())
 
-    for mod_name in ("drivor_cem_standalone", "navsim.agents.utils.drivor_cem_standalone"):
-        try:
-            mod = __import__(mod_name, fromlist=["load_drivor"])
-            info["portable_module"] = mod_name
-            if hasattr(mod, "load_drivor") and info["drivor_ckpt_found"] and info["dinov2_found"]:
-                t0 = time.perf_counter()
-                cwd_prev = Path.cwd()
-                try:
-                    import os
-                    os.chdir(toad_root)
-                    model = mod.load_drivor()
-                    info["model_loaded"] = model is not None
-                    info["load_time_s"] = round(time.perf_counter() - t0, 3)
-                finally:
-                    os.chdir(cwd_prev)
-            break
-        except Exception as exc:
-            info["load_error"] = f"{mod_name}: {type(exc).__name__}: {exc}"
+    probe_code = """
+import json, sys, time, torch
+from pathlib import Path
+from navsim.agents.utils import drivor_cem_standalone as dcs
+
+ckpt_path = sys.argv[1]
+dino_weights = sys.argv[2]
+out = {
+    "portable_module": "navsim.agents.utils.drivor_cem_standalone",
+    "model_loaded": False,
+    "load_error": None,
+}
+if ckpt_path and dino_weights:
+    overrides = dict(dcs.DEFAULT_DRIVOR_OVERRIDES)
+    ib = dict(overrides.get("image_backbone", {}) or {})
+    ib["model_weights"] = dino_weights
+    overrides["image_backbone"] = ib
+    t0 = time.perf_counter()
+    model = dcs.load_drivor(ckpt_path=ckpt_path, overrides=overrides)
+    out["load_time_s"] = round(time.perf_counter() - t0, 3)
+    out["model_loaded"] = model is not None
+    dev = next(model.parameters()).device
+    out["device"] = str(dev)
+    with torch.inference_mode():
+        features, _, _ = dcs._toy_features(model, 1, dcs.DEFAULT_DRIVOR_CONFIG_PATH)
+        score_fn = dcs.make_score_fn(model, features)
+        dummy_trajs = torch.zeros(1, 32, int(model.poses_num), 3, device=dev)
+        dummy_trajs[..., 0] = torch.linspace(2.0, 16.0, int(model.poses_num), device=dev)
+        if dev.type == "cuda":
+            torch.cuda.synchronize(dev)
+        t1 = time.perf_counter()
+        scores = score_fn(dummy_trajs)
+        if dev.type == "cuda":
+            torch.cuda.synchronize(dev)
+        out["score_ms"] = round((time.perf_counter() - t1) * 1000.0, 2)
+        out["score_shape"] = list(scores.shape)
+        out["score_min"] = round(float(scores.min().item()), 4)
+        out["score_max"] = round(float(scores.max().item()), 4)
+print("PROBE_JSON:" + json.dumps(out))
+"""
+    env = dict(os.environ)
+    # Isolate PYTHONPATH strictly to drivor_cem_portable so TOAD/navsim never shadows portable navsim.
+    env["DRIVOR_CEM_ROOT"] = str(portable_root.resolve())
+    env["PYTHONPATH"] = str(portable_root.resolve())
+    env["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"
+    ckpt_arg = str(ckpt_p.resolve()) if info["drivor_ckpt_found"] and ckpt_p is not None else ""
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", probe_code, ckpt_arg, dino_weights],
+            env=env,
+            cwd=str(portable_root.resolve()),
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        parsed = None
+        for line in proc.stdout.splitlines():
+            if line.startswith("PROBE_JSON:"):
+                parsed = json.loads(line[len("PROBE_JSON:") :])
+        if parsed is not None:
+            info.update(parsed)
+        elif proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip().splitlines()
+            info["load_error"] = " | ".join(err[-6:]) if err else f"exit={proc.returncode}"
+    except Exception as exc:
+        info["load_error"] = f"{type(exc).__name__}: {exc}"
     return info
 
 
@@ -236,6 +287,13 @@ def format_smoke_markdown(report: Dict[str, Any]) -> str:
         "## 1. DrivoR & TOAD Installation Check",
         f"- `toad_root_exists`: `{dr['toad_root_exists']}` | `drivor_ckpt_found`: `{dr['drivor_ckpt_found']}` | `dinov2_found`: `{dr['dinov2_found']}`",
         f"- `portable_module`: `{dr['portable_module']}` | `model_loaded`: `{dr['model_loaded']}` | `load_error`: `{dr['load_error']}`",
+    ]
+    if dr.get("model_loaded"):
+        lines.append(
+            f"- `device`: `{dr.get('device')}` | `load_time_s`: `{dr.get('load_time_s')}` | "
+            f"`score_ms`: `{dr.get('score_ms')}` | `score_range`: `[{dr.get('score_min')}, {dr.get('score_max')}]`"
+        )
+    lines += [
         "",
         f"## 2. 4-Way CEM Recovery Smoke Benchmark (5-fold OOF CRC alpha={ab['conformal_alpha']}, n={ab['n_tokens']})",
         "",

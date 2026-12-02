@@ -43,7 +43,7 @@ else
   echo "[drive-hit] Reusing DINOv2 weights at ${DINO_DIR}"
 fi
 
-echo "=== [4/4] Symlinking TOAD/weights & checking lightweight dependencies ==="
+echo "=== [4/4] Linking TOAD & drivor_cem_portable checkpoints/weights and checking deps ==="
 if [ -L "${TOAD_DIR}/weights" ]; then
   rm -f "${TOAD_DIR}/weights"
 elif [ -d "${TOAD_DIR}/weights" ]; then
@@ -51,14 +51,32 @@ elif [ -d "${TOAD_DIR}/weights" ]; then
 fi
 ln -s "${CKPT_DIR}" "${TOAD_DIR}/weights"
 
+PORTABLE_DIR="${TOAD_DIR}/drivor_cem_portable"
+mkdir -p "${PORTABLE_DIR}/checkpoints"
+ln -sfn "${DRIVOR_CKPT}" "${PORTABLE_DIR}/checkpoints/epoch_29_54.6.ckpt"
+if [ -L "${PORTABLE_DIR}/weights" ]; then
+  rm -f "${PORTABLE_DIR}/weights"
+elif [ -d "${PORTABLE_DIR}/weights" ]; then
+  rm -rf "${PORTABLE_DIR}/weights"
+fi
+ln -s "${CKPT_DIR}" "${PORTABLE_DIR}/weights"
+
 "${PYTHON_BIN}" - <<'PY'
 import importlib, subprocess, sys
+checks = (
+    ("timm", "timm"),
+    ("einops", "einops"),
+    ("huggingface_hub", "huggingface_hub"),
+    ("omegaconf", "omegaconf"),
+    ("safetensors", "safetensors"),
+    ("pytorch_lightning", "pytorch-lightning"),
+)
 needed = []
-for pkg in ("timm", "einops", "huggingface_hub", "omegaconf"):
+for mod_name, pip_name in checks:
     try:
-        importlib.import_module(pkg)
+        importlib.import_module(mod_name)
     except ImportError:
-        needed.append(pkg)
+        needed.append(pip_name)
 if needed:
     print("Installing missing packages:", needed)
     subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *needed])
@@ -66,5 +84,6 @@ else:
     print("All lightweight DrivoR/TOAD deps already installed.")
 PY
 
-echo "[done] Discovered TOAD portable/agent files:"
-find "${TOAD_DIR}" -maxdepth 4 \( -name "*drivor*cem*.py" -o -name "*drivor*.py" \) | sort
+echo "[verify] Checking isolated drivor_cem_portable import & checkpoint paths:"
+DRIVOR_CEM_ROOT="${PORTABLE_DIR}" PYTHONPATH="${PORTABLE_DIR}" "${PYTHON_BIN}" -c \
+  "import os; from navsim.agents.utils import drivor_cem_standalone as dcs; print('[ok] drivor_cem_standalone:', dcs.__file__, 'ckpt_exists=', os.path.exists(dcs.DEFAULT_DRIVOR_CKPT_PATH))"
