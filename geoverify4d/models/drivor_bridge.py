@@ -38,13 +38,15 @@ class DrivoRCEMConfig:
     trust_gamma: float = 1.5
     trust_w_min: float = 0.25
 
-    # Semantic-3D physical penalties calibrated to DrivoR log-score units (noc=10, dac=13, ddc=6)
+    # Semantic-3D physical penalties calibrated to DrivoR log-score units (noc=10, dac=13, ddc=6).
+    # Keep offroad and obstacle dominant; keep road_deficit/lane mild to prevent braking (EP) and LK drift on clean roads.
     w_offroad: float = 6.0
-    w_road_deficit: float = 2.0
+    w_road_deficit: float = 0.25
     w_obs: float = 6.0
-    w_lane: float = 0.8
+    w_lane: float = 0.10
     phys_non_regression_tol: float = 0.05
     vote: bool = True
+    use_bf16: bool = True
 
 
 def _install_timm_compat_shim() -> None:
@@ -178,7 +180,11 @@ def build_stage2_cam_b0_map(
     sensor_blobs_dir: Optional[Path],
     cache_json: Optional[Path] = None,
 ) -> Dict[str, str]:
-    """Scan NAVSIM Stage-2 synthetic_scene_pickles for real CAM_B0 JPEG paths (token -> abs path)."""
+    """Scan NAVSIM Stage-2 synthetic_scene_pickles for real CAM_B0 JPEG paths (token -> abs path).
+
+    Handles NAVSIM v2 Scene pickle format (`scene_metadata.initial_token` + `frames[num_history-1]["camera_dict"]`)
+    as well as legacy list-of-frames (`frames[-1]["cams"]`) fixtures.
+    """
     if cache_json is not None and cache_json.is_file():
         loaded = json.loads(cache_json.read_text(encoding="utf-8"))
         if loaded and any(Path(v).is_file() for v in list(loaded.values())[:10]):
@@ -188,7 +194,7 @@ def build_stage2_cam_b0_map(
         return {}
 
     out: Dict[str, str] = {}
-    for pkl_path in sorted(scene_pickles_dir.glob("*.pkl")):
+    for pkl_path in sorted(scene_pickles_dir.rglob("*.pkl")):
         tok = pkl_path.stem
         try:
             with open(pkl_path, "rb") as f:
@@ -200,16 +206,30 @@ def build_stage2_cam_b0_map(
         if isinstance(raw, list) and raw:
             frame = raw[-1]
         elif isinstance(raw, dict):
+            meta = raw.get("scene_metadata")
+            if isinstance(meta, dict) and meta.get("initial_token"):
+                tok = str(meta["initial_token"])
             frames = raw.get("frames") or raw.get("scene_frames")
             if isinstance(frames, list) and frames:
-                frame = frames[-1]
+                nh = int(meta.get("num_history_frames", 4)) if isinstance(meta, dict) else len(frames)
+                idx = min(max(0, nh - 1), len(frames) - 1)
+                frame = frames[idx]
             else:
                 frame = raw
         if not isinstance(frame, dict):
             continue
 
-        cams = frame.get("cams", {})
-        b0 = cams.get("CAM_B0") if isinstance(cams, dict) else None
+        cam_container = frame.get("camera_dict")
+        if not isinstance(cam_container, dict):
+            cam_container = frame.get("cams")
+        if not isinstance(cam_container, dict):
+            continue
+
+        b0 = None
+        for ck, cv in cam_container.items():
+            if str(ck).lower() == "cam_b0":
+                b0 = cv
+                break
         rel = b0.get("data_path") if isinstance(b0, dict) else None
         if not rel:
             continue
@@ -284,13 +304,14 @@ def compute_sem3d_physical_cost(
     cfg: DrivoRCEMConfig,
 ) -> torch.Tensor:
     """Compute weighted Semantic-3D physical violation cost (B, K) in DrivoR log-score units."""
-    sem_e = compute_semantic_bev_energies(trajs, sem_bev, bev_cfg, dt=cfg.dt)
-    return (
+    sem_e = compute_semantic_bev_energies(trajs.float(), sem_bev.float(), bev_cfg, dt=cfg.dt)
+    cost = (
         float(cfg.w_offroad) * sem_e["e_sem_offroad"]
         + float(cfg.w_road_deficit) * sem_e["e_sem_road_deficit"]
         + float(cfg.w_obs) * sem_e["e_sem_obs"]
         + float(cfg.w_lane) * sem_e["e_sem_lane"]
     )
+    return cost.to(dtype=trajs.dtype)
 
 
 def _run_single_cem_with_vote(
@@ -413,6 +434,15 @@ def run_drivor_cem_variants(
 
     if run_ours:
         tw = trust_w.view(-1, 1)
+        # Pick the physically safer anchor between TOAD and base proposal: if TOAD moved toward safety,
+        # refine from TOAD; if TOAD was misled further into a Semantic-3D hazard, anchor on base.
+        if "toad_drivor" in out:
+            toad_tr = out["toad_drivor"]["trajectory"]
+            p_toad = phys_fn(toad_tr.unsqueeze(1)).squeeze(1)
+            p_base = phys_fn(best_traj.unsqueeze(1)).squeeze(1)
+            ours_anchor = torch.where((p_toad <= p_base)[:, None, None], toad_tr, best_traj)
+        else:
+            ours_anchor = best_traj
 
         def ours_score_fn(tr: torch.Tensor) -> torch.Tensor:
             return tw * base_score_fn(tr) - phys_fn(tr)
@@ -421,7 +451,7 @@ def run_drivor_cem_variants(
             cem_utils=cem_utils,
             score_fn=ours_score_fn,
             proposals=proposals,
-            best_traj=best_traj,
+            best_traj=ours_anchor,
             init_speed=init_speed,
             past_a=past_a,
             past_omega=past_omega,

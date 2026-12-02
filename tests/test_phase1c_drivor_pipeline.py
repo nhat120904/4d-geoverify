@@ -72,11 +72,19 @@ def test_build_drivor_ego_status_and_features_with_and_without_cam_b0(tmp_path: 
     assert feat_no_b0["drivor_image"].shape == (1, 4, 3, 24, 32)
     assert torch.allclose(feat_no_b0["drivor_image"][0, 1], torch.zeros(3, 24, 32))
 
-    # Build stage2 cam_b0_map from a mock synthetic scene pickle -> real CAM_B0 loaded in slot 1
+    # Build stage2 cam_b0_map from a NAVSIM v2 synthetic scene pickle (scene_metadata + frames[3]['camera_dict'])
     pkls_dir = tmp_path / "synthetic_scene_pickles"
     pkls_dir.mkdir(parents=True, exist_ok=True)
-    with open(pkls_dir / "tok_test_1.pkl", "wb") as f:
-        pickle.dump([{"cams": {"CAM_B0": {"data_path": "2021.09.29_logA/CAM_B0/frame0.jpg"}}}], f)
+    frames = [{"camera_dict": {}} for _ in range(5)]
+    frames[3]["camera_dict"] = {"cam_b0": {"data_path": "2021.09.29_logA/CAM_B0/frame0.jpg"}}
+    with open(pkls_dir / "arbitrary_filename.pkl", "wb") as f:
+        pickle.dump(
+            {
+                "scene_metadata": {"initial_token": "tok_test_1", "num_history_frames": 4},
+                "frames": frames,
+            },
+            f,
+        )
 
     b0_map = build_stage2_cam_b0_map(pkls_dir, tmp_path, cache_json=tmp_path / "b0_map.json")
     assert b0_map["tok_test_1"] == cam_files["CAM_B0"]

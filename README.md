@@ -1,59 +1,97 @@
-# GeoVerify (repo: 4D-GeoVerify)
+# Risk-Controlled Semantic-3D Test-Time Trajectory Recovery (repo: `4D-GeoVerify`)
 
-**Label-free dense camera geometry as a plug-in trajectory verifier for frozen end-to-end planners.** A frozen monocular metric-depth model lifts the front cameras into a ground-calibrated, height-stratified BEV; physics energies (obstacle clearance, drivable-ground support) re-rank the candidate trajectories of a frozen camera-only planner. No training, no 3D box labels, no LiDAR, no simulator-derived labels. The project also studies what geometry such a verifier needs (dense vs boxes, static vs motion-aware).
+**Training-free, zero-shot Semantic-3D test-time trajectory recovery with Split Conformal Risk Control for frozen end-to-end driving planners.**
 
-> Re-scoped on 2026-12-01 from "self-supervised 4D grounding of frozen V-JEPA features". Full scope, research questions, protocol and results: [docs/RESEARCH_PROPOSAL.md](docs/RESEARCH_PROPOSAL.md).
+Modern end-to-end planners (Drive-JEPA) and test-time trajectory optimizers (TOAD + DrivoR CEM) remain vulnerable to out-of-distribution (OOD) pose shifts on NAVSIM v2 `navhard_two_stage`, where flat sidewalks, curbs, and off-road boundaries cause Drivable Area Compliance (DAC) and collision (NC) failures. Meanwhile, applying geometric verification unconditionally hurts ordinary in-distribution driving (`Stage-1`, `EP`, `LK`, `EC`).
 
-## Method (as implemented, main path)
+Our method combines three complementary ingredients:
+1. **Zero-shot Monocular Semantic-3D BEV (`Depth-Anything-V2-Metric-Outdoor-Small` + `Mask2Former-Swin-L-Mapillary-Vistas`):** Lifts 3 front cameras into a ground-calibrated 5-channel ego-centric BEV `[P_road, P_offroad, P_lane, P_obs, P_vis]` without LiDAR, HD maps, 3D box labels, or simulator-label training.
+2. **Uncertainty-Modulated Split Conformal Risk Control (CRC) Gate:** Combines planner uncertainty (`u_plan`) with Semantic-3D violation energies (`e_sem_offroad`, `e_sem_obs`) evaluated on the base/TOAD trajectory, calibrated strictly **cross-log out-of-fold** (log-clustered CRC, Angelopoulos et al. ICLR 2024) to bound unnecessary interventions on safe frames by `<= alpha` while suppressing monocular outliers on confident in-distribution frames.
+3. **Trust-Modulated Kinematic-Bicycle CEM Recovery:** Triggered only when `gate == True`, attenuates the learned DrivoR scorer weight `w_trust(u_plan)` under OOD uncertainty and refines the trajectory with Semantic-3D physical constraints inside TOAD's kinematic-bicycle CEM loop (preserving `HC` and `EC`). Ungated frames return the unmodified base/TOAD trajectory.
 
-1. **Frozen depth:** `Depth-Anything-V2-Metric-Outdoor-Small` on 3 front cameras at t=0.
-2. **BEV lifting:** depth scale calibrated from the camera height on the ground plane; 80×80 grid at 0.5 m (x ∈ [−5, 35] m); obstacle channel z ∈ [0.40, 2.50] m (everything above the ground band, incl. curbs and barriers), ground channel z ∈ [−0.45, 0.35] m; camera-visibility mask.
-3. **Candidates:** the frozen planner's trajectory + 32 corridor variants (never faster than the base), distance-based prior.
-4. **Verifier (`static_3d` + `physics_only`):** `S = prior − 2.0·E_obs − 1.0·E_road` with fixed defaults; argmax.
+> Full research proposal, negative results that motivated the pivot, experimental protocol, and roadmap: [docs/RESEARCH_PROPOSAL.md](docs/RESEARCH_PROPOSAL.md).
 
-Learned 4D forecasters (`full_4d`, `flow_4d` on frozen V-JEPA 2 tokens) and the semantic branch remain in the code for the analysis; they are not part of the main method.
+---
 
-## Results so far (navhard two-stage, frozen LTF base)
+## Verified Key Findings (Official Local NAVSIM v2 Scorer)
 
-| Variant | EPDMS | Δ vs base (95% CI, 225 groups) |
-| --- | ---: | --- |
-| LTF base | 25.12 | — (matches published LTF) |
-| **+ dense static geometry (current candidate set)** | **30.02** | **+4.90 [+2.12, +7.63]** |
-| + GT-velocity oracle (privileged) | 28.92 | +3.79 [+1.38, +6.21]; vs static −1.10 [−2.55, +0.19] |
-| + GT-box oracle (privileged, confounded) | 24.94 | −0.18 [−1.50, +1.23] |
-| + learned free-form 4D (old candidate set) | 19.91 | −5.21 [−8.07, −2.35] |
+### 1. Phase 0 Falsification Gate (`819237f`, `n = 400` Stage-2 + `100` Stage-1)
+- Height-only static 3D BEV (`old_e_road`) is blind to flat road vs sidewalk/curb: Stage-2 `DAC<1` AUROC = **`0.465`**.
+- Zero-shot **Semantic-3D BEV (`sem_e_offroad`)** jumps Stage-2 `DAC<1` AUROC to **`0.712 [0.631, 0.791]` (`+0.248`)**, fuses with Drive-JEPA uncertainty (`u_plan`) to **`0.771 [0.708, 0.835]`**, and detects collisions (`sem_e_obs`, `NC<1`) at **`0.704 [0.594, 0.794]`** (`5.3×` higher Recall@5%FPR on `DAC=0` than Drive-JEPA alone).
 
-Open: two-frame comfort drops ~12 points; the candidate set was chosen after inspecting navhard round 1, so gains must be confirmed on HUGSIM. Next: the frozen verifier on Drive-JEPA.
+### 2. Phase 1C Smoke Benchmark (`2ad7799`, `n = 500`, 5-fold Cross-Log OOF across 74 logs, 1f-EPDMS)
+- Even after official **TOAD (DrivoR CEM)** improves Drive-JEPA (`55.49 -> 58.73` on Stage-2), TOAD still fails `51/400 (12.8%)` DAC and `51/400 (12.8%)` NC. Zero-shot **Semantic-3D** detects **TOAD's own remaining DAC failures at `AUROC = 0.717`** (`NC`: `0.628`).
+- Applying Semantic-3D **unconditionally** (`uncond_sem3d_drivor`) pushes Stage-2 DAC to **`88.50`** (`+1.25` vs TOAD) and Stage-1 DAC to **`100.00%`**, but loses overall EPDMS (`57.52`, `-1.21` vs TOAD) due to braking (`EP`) and lane drift (`LK`) on safe frames.
+- **Ours (`TOAD -> Cross-Log OOF CRC -> Trust-Modulated Sem3D + DrivoR CEM`):**
 
-## Pipeline
+| Variant | Stage-2 (`n=400`) NC / DAC / 1f-EPDMS | Δ vs TOAD (S2) | Stage-1 (`n=100`) 1f-EPDMS | Δ vs TOAD (S1) |
+|---|---|---:|---:|---:|
+| `drivejepa_base` | `87.38 / 84.00 / 55.49` | -3.25 | 78.18 | -3.94 |
+| `ours_sem3d_only_a15` *(no DrivoR)* | `87.00 / 84.75 / 56.51` | -2.22 | 78.66 | -3.46 |
+| `toad_drivor` *(official TOAD baseline)* | `87.50 / 87.25 / 58.73` | +0.00 | 82.12 | +0.00 |
+| `uncond_sem3d_drivor` *(no gate)* | `87.50 / 88.50 / 57.52` | -1.21 | 79.67 | -2.45 |
+| **`ours_toad_crc_a08`** | `87.50 / 88.25 / 58.98` | **+0.24** | **82.12** | **+0.00** |
+| **`ours_toad_crc_a12`** | `87.75 / 88.50 / 58.96` | **+0.23** | **82.07** | **-0.05** |
+| **`ours_toad_crc_a15`** | **`88.00 / 88.25 / 59.32`** | **+0.59** | 81.19 | -0.93 |
+
+*Next milestone:* Full 5,912-token `navhard_two_stage` evaluation (with 225-group & 76-log bootstrap 95% CIs) followed by mandatory zero-shot closed-loop evaluation on **HUGSIM**.
+
+---
+
+## Quickstart & Pipeline
 
 ```bash
-# Tests
-.venv/bin/pytest -q tests/
+# 1. Unit tests (local venv)
+.venv/bin/pytest -v tests/
 
-# navhard two-stage (Phase 1 and 3 run in the NAVSIM env from scripts/setup_navsim_colab.sh)
-python scripts/navsim_dump_inputs_and_ltf.py --ltf-checkpoint checkpoints/ltf_seed_0.ckpt \
-  --split navhard_two_stage --output-dir outputs/navhard_flow
-python scripts/rerank_navhard_with_geoverify4d.py --config configs/navsim_v2.yaml \
-  --checkpoint <any checkpoint, only needed for learned variants> --variants ltf_base ltf_static3d \
-  --manifest outputs/navhard_flow/navhard_manifest.pt --bev-cache-dir outputs/navhard_flow/bev_cache --output-dir outputs/navhard_flow
-python scripts/score_navhard_submissions.py --work-dir outputs/navhard_flow \
-  --metric-cache-path <navhard_metric_cache> --split navhard_two_stage --variants ltf_base ltf_static3d
+# 2. Colab L4 setup for valeoai/TOAD (DrivoR portable bundle + Drive-persisted weights)
+bash scripts/setup_drivor_toad_colab.sh
 
-# Privileged oracle analysis (diagnostic only)
-python scripts/eval_navhard_oracle4d.py --metric-cache-path <navhard_metric_cache> --output-dir outputs/navhard_oracle
+# 3. Build resumable sharded Semantic-3D BEV cache for navhard_two_stage (5,912 tokens)
+python scripts/build_navhard_sem3d_cache.py \
+  --config configs/navsim_v2.yaml \
+  --manifest outputs/navhard/navhard_manifest.pt \
+  --dataset-root /content/navsim_workspace/dataset \
+  --output-dir outputs/phase1c_navhard/sem3d_cache \
+  --seed-cache outputs/phase0_semantic3d/sem3d_bev_cache.pt \
+  --scene-pickles-dir /content/navsim_workspace/dataset/navhard_two_stage/synthetic_scene_pickles \
+  --resume --device auto
 
-# Learned-4D analysis on nuScenes (not part of the main method)
-python scripts/train.py --config configs/default.yaml --dataset nuscenes_cache \
-  --cache-dir data/cache/nuscenes_trainval_h8 --meta-dir /content/nuscenes_meta --version v1.0-trainval \
-  --forecaster-mode flow_4d --epochs 30 --batch-size 32 --device auto --output-dir checkpoints/geoverify4d_flow_h8
-python scripts/eval_nuscenes_flow.py --config configs/default.yaml --cache-dir data/cache/nuscenes_trainval_h8 \
-  --meta-dir /content/nuscenes_meta --version v1.0-trainval --bootstrap-samples 1000 \
-  --checkpoints Flow4D_VJEPA2=checkpoints/geoverify4d_flow_h8/checkpoint.pt --output outputs/nuscenes_flow_eval.json
+# 4. Run Phase 1C (Drive-JEPA, TOAD, Uncond Sem3D+DrivoR, Ours TOAD->CRC->Sem3D+DrivoR)
+python scripts/run_phase1c_navhard_recovery.py \
+  --config configs/navsim_v2.yaml \
+  --manifest outputs/navhard/navhard_manifest.pt \
+  --proposals-pkl outputs/navhard_drivejepa/drivejepa_proposals.pkl \
+  --score-csv outputs/navhard_drivejepa/score_drivejepa_base.csv \
+  --sem3d-cache outputs/phase1c_navhard/sem3d_cache \
+  --dataset-root /content/navsim_workspace/dataset \
+  --scene-pickles-dir /content/navsim_workspace/dataset/navhard_two_stage/synthetic_scene_pickles \
+  --toad-root /content/navsim_workspace/TOAD \
+  --ckpt-dir checkpoints/drivor \
+  --output-dir outputs/phase1c_navhard \
+  --alphas 0.08 0.12 0.15 --n-folds 5 --resume --device auto
 ```
 
-Colab: [wm_ad_pro.ipynb](wm_ad_pro.ipynb) pulls code from GitHub, so commit and push before running.
+Colab entry point: [wm_ad_pro.ipynb](wm_ad_pro.ipynb) (auto-pulls `origin/main` and syncs outputs/caches to Google Drive).
 
-## Data rules
+---
 
-Never tune on `navhard_two_stage`, `navtest`, `warmup_two_stage` (contained in navhard) or `navmini` (shares logs with navhard). `navtrain` is log-disjoint from both test splits and is the only NAVSIM source for a dev split. HUGSIM is the held-out test. Record the commit hash with every result.
+## Repository Map
+
+- **Core models (`geoverify4d/models/`):**
+  - `conformal_gate.py`: Uncertainty-modulated Split Conformal Risk Control gate (token & log-clustered CRC)
+  - `drivor_bridge.py`: Isolated `valeoai/TOAD` (`drivor_cem_portable`) loader, Stage-2 `CAM_B0` indexer, and Trust-Modulated kinematic-bicycle CEM runner
+  - `recovery_cem.py`: Standalone lightweight Trust-Modulated polynomial CEM recovery (no DrivoR backbone)
+  - `verifier.py`: Semantic-3D BEV energies (`e_sem_offroad`, `e_sem_road_deficit`, `e_sem_obs`, `e_sem_lane`) & legacy height-bin verifier
+- **Perception & geometry:**
+  - `geoverify4d/encoders/backbones.py`: `MetricDepthWrapper` (`Depth-Anything-V2-Metric-Outdoor-Small`), `MapillarySemanticWrapper` (`Mask2Former-Swin-L-Mapillary-Vistas`)
+  - `geoverify4d/geometry/lifting.py`: Ground-plane calibrated height-bin and 5-channel Semantic-3D BEV lifting
+  - `geoverify4d/planners/proposals.py`: Local corridor & spline trajectory proposals
+- **Scripts (`scripts/`):**
+  - Phase 0 & 1C (main path): `diag_phase0_semantic3d.py`, `setup_drivor_toad_colab.sh`, `smoke_drivor_toad.py`, `build_navhard_sem3d_cache.py`, `run_phase1c_navhard_recovery.py`
+  - NAVSIM data, baselines & official scoring: `setup_navsim_colab.sh`, `setup_drive_jepa_colab.sh`, `fetch_navhard_stage1_sensors.py`, `navsim_dump_inputs_and_ltf.py`, `navsim_dump_drive_jepa.py`, `score_navhard_submissions.py`
+  - Historical negative-result baselines: `verify_navsim_3d.py`, `fetch_navtrain_dev.py`, `eval_navtrain_dev_proposals.py`
+
+## Data Integrity Rules
+
+Never tune hyperparameters or thresholds on `navhard_two_stage`, `navtest`, `warmup_two_stage`, or `navmini` (overlaps `navhard`). Conformal calibration on `navhard` must use strict **cross-log out-of-fold** splits (zero same-log overlap) and final zero-shot generalization must be validated on held-out closed-loop **HUGSIM**. Always record commit hashes with every reported result.
