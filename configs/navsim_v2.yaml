@@ -20,37 +20,12 @@ bev:
     - CAM_R0
 
 encoder:
-  visual_backend: vjepa2
-  visual_model_id: facebook/vjepa2-vitl-fpc64-256
   depth_model_id: depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf
-  visual_dim: 1024
-  patch_grid: [8, 8]
+  semantic_model_id: facebook/mask2former-swin-large-mapillary-vistas-semantic
   num_history_frames: 4
   future_horizon: 8
 
 model:
-  d_model: 192
-  num_heads: 6
-  num_layers: 3
-  forecaster_mode: full_4d
-  verifier_mode: full_factorized
   lambda_obs: 2.0
   lambda_road: 1.0
-  lambda_sem: 0.5
-  sem_bound: 2.0
   calibrate_weights: false
-
-train:
-  batch_size: 16
-  epochs: 25
-  lr: 0.0003
-  weight_decay: 0.0001
-  grad_clip: 1.0
-  num_workers: 0
-  seed: 42
-  w_4d_geo: 1.0
-  w_cf: 1.0
-  w_jepa: 0.5
-  w_base_imitation: 0.5
-  num_proposals: 64
-  num_negatives: 12

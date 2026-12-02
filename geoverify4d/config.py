@@ -1,8 +1,8 @@
-"""Configuration dataclasses and YAML loader for 4D-GeoVerify v2."""
+"""Configuration dataclasses and YAML loader for GeoVerify."""
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Tuple
 
@@ -11,7 +11,7 @@ import yaml
 
 @dataclass
 class BEVConfig:
-    """Height-stratified 4D BEV grid and ego footprint configuration.
+    """Height-stratified BEV grid and ego footprint configuration.
 
     Coordinate frame follows standard right-handed ego convention:
     +x forward, +y left, +z up, ground plane at z = 0.
@@ -53,53 +53,28 @@ class BEVConfig:
 
 @dataclass
 class EncoderConfig:
-    """Frozen foundation visual & metric depth encoder configuration."""
+    """Frozen foundation metric depth and semantic segmentation encoder configuration."""
 
-    visual_backend: str = "vjepa2"  # "vjepa2" | "dinov2"
-    visual_model_id: str = "facebook/vjepa2-vitl-fpc64-256"
     depth_model_id: str = "depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf"
+    semantic_model_id: str = "facebook/mask2former-swin-large-mapillary-vistas-semantic"
     visual_dim: int = 1024
-    patch_grid: Tuple[int, int] = (8, 8)
     num_history_frames: int = 4
-    future_horizon: int = 6  # 3.0s @ 2Hz for nuScenes; 8 for NAVSIM 4.0s
+    future_horizon: int = 8
 
 
 @dataclass
 class ModelConfig:
-    """Trainable 4D forecaster and factorized energy verifier configuration."""
-
-    d_model: int = 192
-    num_heads: int = 6
-    num_layers: int = 3
-    forecaster_mode: str = "full_4d"  # "full_4d" | "vjepa_only" | "static_3d"
-    verifier_mode: str = "full_factorized"  # "base_only" | "semantic_2d_only" | "physics_only" | "full_factorized"
+    """Physics/semantic geometric verifier energy weights."""
 
     lambda_obs: float = 2.0
     lambda_road: float = 1.0
-    lambda_sem: float = 0.5
-    sem_bound: float = 2.0
+    lambda_sem: float = 0.0
     calibrate_weights: bool = False
 
 
-@dataclass
-class TrainConfig:
-    """Training and optimization hyperparameters."""
-
-    batch_size: int = 8
-    epochs: int = 12
-    lr: float = 3e-4
-    weight_decay: float = 1e-4
-    grad_clip: float = 1.0
-    num_workers: int = 0
-    seed: int = 42
-
-    w_4d_geo: float = 1.0
-    w_cf: float = 1.0
-    w_jepa: float = 0.5
-    w_base_imitation: float = 0.5
-
-    num_proposals: int = 64
-    num_negatives: int = 12
+def _filter_dataclass_kwargs(dc_cls, raw: dict) -> dict:
+    valid = {f.name for f in fields(dc_cls)}
+    return {k: v for k, v in raw.items() if k in valid}
 
 
 @dataclass
@@ -109,32 +84,28 @@ class GeoVerifyConfig:
     bev: BEVConfig = field(default_factory=BEVConfig)
     encoder: EncoderConfig = field(default_factory=EncoderConfig)
     model: ModelConfig = field(default_factory=ModelConfig)
-    train: TrainConfig = field(default_factory=TrainConfig)
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "GeoVerifyConfig":
         with open(path, "r", encoding="utf-8") as f:
             raw = yaml.safe_load(f) or {}
 
-        bev_raw = dict(raw.get("bev", {}))
+        bev_raw = _filter_dataclass_kwargs(BEVConfig, dict(raw.get("bev", {})))
         if "front_cameras" in bev_raw:
             bev_raw["front_cameras"] = tuple(bev_raw["front_cameras"])
 
-        enc_raw = dict(raw.get("encoder", {}))
-        if "patch_grid" in enc_raw:
-            enc_raw["patch_grid"] = tuple(enc_raw["patch_grid"])
+        enc_raw = _filter_dataclass_kwargs(EncoderConfig, dict(raw.get("encoder", {})))
+        model_raw = _filter_dataclass_kwargs(ModelConfig, dict(raw.get("model", {})))
 
         return cls(
             bev=BEVConfig(**bev_raw),
             encoder=EncoderConfig(**enc_raw),
-            model=ModelConfig(**raw.get("model", {})),
-            train=TrainConfig(**raw.get("train", {})),
+            model=ModelConfig(**model_raw),
         )
 
     def to_dict(self) -> dict:
         data = asdict(self)
         data["bev"]["front_cameras"] = list(self.bev.front_cameras)
-        data["encoder"]["patch_grid"] = list(self.encoder.patch_grid)
         return data
 
     def save_yaml(self, path: str | Path) -> None:
