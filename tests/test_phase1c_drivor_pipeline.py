@@ -159,6 +159,27 @@ def test_run_drivor_cem_variants_recovers_against_corrupted_ood_drivor():
     assert e_toad["e_sem_offroad"][0, 0].item() > 0.40
     assert e_ours["e_sem_offroad"][0, 0].item() < 0.05
 
+    # Batched B=4 execution must produce identical per-sample recovery shapes and clean offroad energy
+    res_b4 = run_drivor_cem_variants(
+        base_score_fn=corrupted_drivor_score,
+        cem_utils=mock_cem,
+        ego_status=ego_st.repeat(4, 1, 1),
+        proposals=props.repeat(4, 1, 1, 1),
+        best_traj=best_traj.repeat(4, 1, 1),
+        sem_bev=sem_bev.repeat(4, 1, 1, 1),
+        bev_cfg=bev_cfg,
+        u_plan=torch.full((4,), 0.75),
+        cfg=DrivoRCEMConfig(),
+        run_toad=True,
+        run_uncond_sem3d=True,
+        run_ours=True,
+        seed=2,
+    )
+    assert res_b4["toad_drivor"]["trajectory"].shape == (4, H, 3)
+    assert res_b4["ours_drivor"]["trajectory"].shape == (4, H, 3)
+    e_ours_b4 = compute_semantic_bev_energies(res_b4["ours_drivor"]["trajectory"].unsqueeze(1), sem_bev.repeat(4, 1, 1, 1), bev_cfg)
+    assert (e_ours_b4["e_sem_offroad"][:, 0] < 0.05).all().item() is True
+
 
 def test_cross_log_oof_gates_and_sharded_sem3d_cache(tmp_path: Path):
     rng = np.random.default_rng(7)

@@ -175,6 +175,29 @@ def extract_log_name_from_item(item: Dict[str, Any]) -> str:
     return "unknown_log"
 
 
+class _DummyUnpickled:
+    """Placeholder class for external types (e.g. nuplan) when reading Stage-2 metadata pickles."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def __setstate__(self, state: Any) -> None:
+        pass
+
+
+class _SafeMetaUnpickler(pickle.Unpickler):
+    def find_class(self, module: str, name: str) -> Any:
+        try:
+            return super().find_class(module, name)
+        except Exception:
+            return _DummyUnpickled
+
+
+def _safe_pickle_load(path: Path) -> Any:
+    with open(path, "rb") as f:
+        return _SafeMetaUnpickler(f).load()
+
+
 def build_stage2_cam_b0_map(
     scene_pickles_dir: Optional[Path],
     sensor_blobs_dir: Optional[Path],
@@ -183,7 +206,7 @@ def build_stage2_cam_b0_map(
     """Scan NAVSIM Stage-2 synthetic_scene_pickles for real CAM_B0 JPEG paths (token -> abs path).
 
     Handles NAVSIM v2 Scene pickle format (`scene_metadata.initial_token` + `frames[num_history-1]["camera_dict"]`)
-    as well as legacy list-of-frames (`frames[-1]["cams"]`) fixtures.
+    as well as legacy list-of-frames (`frames[-1]["cams"]`) fixtures, even when nuplan is not installed.
     """
     if cache_json is not None and cache_json.is_file():
         loaded = json.loads(cache_json.read_text(encoding="utf-8"))
@@ -194,11 +217,11 @@ def build_stage2_cam_b0_map(
         return {}
 
     out: Dict[str, str] = {}
-    for pkl_path in sorted(scene_pickles_dir.rglob("*.pkl")):
+    cand_files = sorted(p for p in scene_pickles_dir.rglob("*") if p.is_file() and not p.name.startswith("."))
+    for pkl_path in cand_files:
         tok = pkl_path.stem
         try:
-            with open(pkl_path, "rb") as f:
-                raw = pickle.load(f)
+            raw = _safe_pickle_load(pkl_path)
         except Exception:
             continue
 
@@ -250,7 +273,7 @@ def _load_normalized_cam(path: Optional[Path], image_size: Tuple[int, int]) -> T
     W, H = int(image_size[0]), int(image_size[1])
     if path is not None and path.is_file():
         with Image.open(path) as im:
-            rgb = im.convert("RGB").resize((W, H))
+            rgb = im.convert("RGB").resize((W, H), resample=Image.Resampling.BILINEAR)
             arr = (np.asarray(rgb, dtype=np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
         return torch.from_numpy(arr).permute(2, 0, 1), True
     return torch.zeros((3, H, W), dtype=torch.float32), False

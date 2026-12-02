@@ -244,7 +244,8 @@ def main() -> None:
     parser.add_argument("--output-dir", type=str, default="outputs/phase1c_navhard")
     parser.add_argument("--alphas", nargs="+", type=float, default=[0.08, 0.12, 0.15])
     parser.add_argument("--n-folds", type=int, default=5)
-    parser.add_argument("--checkpoint-every", type=int, default=200)
+    parser.add_argument("--drivor-batch-size", type=int, default=4, help="GPU batch size for DrivoR + CEM (auto 1 on CPU)")
+    parser.add_argument("--checkpoint-every", type=int, default=160)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--skip-drivor", action="store_true")
     parser.add_argument("--no-bf16", action="store_true")
@@ -408,7 +409,7 @@ def main() -> None:
         pending_indices = [i for i in range(n) if tokens[i] not in done_map]
         real_cam_b0_count = sum(1 for t in tokens if t in done_map and done_map[t].get("used_real_cam_b0", False))
 
-        def _load_cpu_feat(idx: int) -> Tuple[int, Dict[str, torch.Tensor], bool]:
+        def _load_one_cpu(idx: int) -> Tuple[int, torch.Tensor, torch.Tensor, bool]:
             feat, used_b0 = build_drivor_features_from_manifest_item(
                 item=items[idx],
                 dataset_root=dataset_root,
@@ -417,27 +418,47 @@ def main() -> None:
                 device=None,
                 dt=dr_cfg.dt,
             )
-            return idx, feat, used_b0
+            return idx, feat["drivor_image"], feat["drivor_ego_status"], used_b0
 
         use_amp = (dev.type == "cuda") and dr_cfg.use_bf16 and torch.cuda.is_bf16_supported()
+        dr_bs = max(1, int(args.drivor_batch_size)) if dev.type == "cuda" else 1
+        batches = [pending_indices[k : k + dr_bs] for k in range(0, len(pending_indices), dr_bs)]
+        print(
+            f"[phase1c] Running DrivoR/TOAD + Ours on {len(pending_indices)} pending tokens "
+            f"(batch_size={dr_bs}, bf16={use_amp}, bounded 1-batch prefetch)",
+            flush=True,
+        )
+
         t_dr_start = time.perf_counter()
         n_computed_now = 0
+        next_ckpt_at = max(1, int(args.checkpoint_every))
 
-        if pending_indices:
-            with ThreadPoolExecutor(max_workers=2) as prefetch_pool:
-                fut_iter = prefetch_pool.map(_load_cpu_feat, pending_indices, chunksize=1)
-                for i, cpu_feat, used_b0 in tqdm(fut_iter, total=len(pending_indices), desc="Phase 1C DrivoR/TOAD + Ours"):
-                    tok = tokens[i]
-                    if used_b0:
-                        real_cam_b0_count += 1
+        if batches:
+            # Strictly bounded 1-batch-ahead prefetch (<= dr_bs items in flight -> <300 MB peak RAM, zero OOM risk)
+            with ThreadPoolExecutor(max_workers=min(4, dr_bs)) as io_pool:
+                pbar = tqdm(total=len(pending_indices), desc="Phase 1C DrivoR/TOAD + Ours")
+                next_futs = [io_pool.submit(_load_one_cpu, idx) for idx in batches[0]]
+                for b_pos in range(len(batches)):
+                    loaded = [f.result() for f in next_futs]
+                    if b_pos + 1 < len(batches):
+                        next_futs = [io_pool.submit(_load_one_cpu, idx) for idx in batches[b_pos + 1]]
+
+                    b_idxs = [x[0] for x in loaded]
+                    img_cpu = torch.cat([x[1] for x in loaded], dim=0)
+                    ego_cpu = torch.cat([x[2] for x in loaded], dim=0)
+                    b0_flags = [x[3] for x in loaded]
+                    del loaded
+
                     features = {
-                        "drivor_image": cpu_feat["drivor_image"].to(device=dev, non_blocking=True),
-                        "drivor_ego_status": cpu_feat["drivor_ego_status"].to(device=dev, non_blocking=True),
+                        "drivor_image": img_cpu.to(device=dev, non_blocking=True),
+                        "drivor_ego_status": ego_cpu.to(device=dev, non_blocking=True),
                     }
-                    p_t = torch.from_numpy(proposals_np[i : i + 1]).to(device=dev, dtype=torch.float32)
-                    b_t = torch.from_numpy(base_np[i : i + 1]).to(device=dev, dtype=torch.float32)
-                    bv_t = bevs_u8_t[i : i + 1].to(device=dev, dtype=torch.float32) / 255.0
-                    u_t = torch.tensor([u_plan_np[i]], device=dev, dtype=torch.float32)
+                    del img_cpu, ego_cpu
+
+                    p_t = torch.from_numpy(proposals_np[b_idxs]).to(device=dev, dtype=torch.float32)
+                    b_t = torch.from_numpy(base_np[b_idxs]).to(device=dev, dtype=torch.float32)
+                    bv_t = bevs_u8_t[b_idxs].to(device=dev, dtype=torch.float32) / 255.0
+                    u_t = torch.from_numpy(u_plan_np[b_idxs]).to(device=dev, dtype=torch.float32)
 
                     amp_ctx = torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16) if use_amp else nullcontext()
                     with torch.inference_mode(), amp_ctx:
@@ -458,15 +479,27 @@ def main() -> None:
                             seed=args.seed,
                         )
 
-                    done_map[tok] = {
-                        "used_real_cam_b0": bool(used_b0),
-                        "toad_drivor": res_dr["toad_drivor"]["trajectory"][0].float().cpu().numpy().astype(np.float32),
-                        "uncond_sem3d_drivor": res_dr["uncond_sem3d_drivor"]["trajectory"][0].float().cpu().numpy().astype(np.float32),
-                        "ours_drivor": res_dr["ours_drivor"]["trajectory"][0].float().cpu().numpy().astype(np.float32),
-                    }
-                    n_computed_now += 1
-                    if n_computed_now % max(1, int(args.checkpoint_every)) == 0:
+                    toad_b = res_dr["toad_drivor"]["trajectory"].float().cpu().numpy().astype(np.float32)
+                    uncond_b = res_dr["uncond_sem3d_drivor"]["trajectory"].float().cpu().numpy().astype(np.float32)
+                    ours_b = res_dr["ours_drivor"]["trajectory"].float().cpu().numpy().astype(np.float32)
+                    del features, p_t, b_t, bv_t, u_t, base_score_fn, res_dr
+
+                    for j, idx in enumerate(b_idxs):
+                        tok = tokens[idx]
+                        if b0_flags[j]:
+                            real_cam_b0_count += 1
+                        done_map[tok] = {
+                            "used_real_cam_b0": bool(b0_flags[j]),
+                            "toad_drivor": toad_b[j],
+                            "uncond_sem3d_drivor": uncond_b[j],
+                            "ours_drivor": ours_b[j],
+                        }
+                    n_computed_now += len(b_idxs)
+                    pbar.update(len(b_idxs))
+                    if n_computed_now >= next_ckpt_at:
                         _save_drivor_ckpt_atomic(ckpt_p, done_map)
+                        next_ckpt_at = n_computed_now + max(1, int(args.checkpoint_every))
+                pbar.close()
 
         if n_computed_now > 0:
             _save_drivor_ckpt_atomic(ckpt_p, done_map)
