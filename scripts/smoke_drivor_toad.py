@@ -53,8 +53,17 @@ def _probe_drivor_toad(toad_root: Optional[Path], ckpt_dir: Optional[Path]) -> D
             dino_weights = str((dino_dir / "pytorch_model.bin").resolve())
 
     probe_code = """
-import json, sys, time, torch
+import json, sys, time, timm, torch
 from pathlib import Path
+
+_orig_create_model = timm.create_model
+def _compat_create_model(model_name, *args, **kwargs):
+    if isinstance(model_name, str) and model_name.startswith("timm/"):
+        bare = model_name[len("timm/"):]
+        model_name = bare if timm.is_model(bare) else f"hf-hub:{model_name}"
+    return _orig_create_model(model_name, *args, **kwargs)
+timm.create_model = _compat_create_model
+
 from navsim.agents.utils import drivor_cem_standalone as dcs
 
 ckpt_path = sys.argv[1]
