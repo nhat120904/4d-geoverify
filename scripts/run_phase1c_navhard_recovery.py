@@ -1,0 +1,511 @@
+"""Phase 1C: Full-scale & 500-token navhard recovery benchmark comparing Drive-JEPA, TOAD (DrivoR CEM), Unconditional Sem3D, and Ours."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import pickle
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import numpy as np
+import torch
+from tqdm import tqdm
+
+from geoverify4d.config import GeoVerifyConfig
+from geoverify4d.models.conformal_gate import ConformalGateConfig, SplitConformalGate
+from geoverify4d.models.drivor_bridge import (
+    DrivoRCEMConfig,
+    build_drivor_features_from_manifest_item,
+    build_stage2_cam_b0_map,
+    extract_log_name_from_item,
+    load_portable_drivor,
+    run_drivor_cem_variants,
+)
+from geoverify4d.models.recovery_cem import RecoveryCEMConfig, TrustModulatedCEMRecovery
+from geoverify4d.models.verifier import compute_semantic_bev_energies
+from scripts.build_navhard_sem3d_cache import load_sem3d_cache_lookup
+
+
+def _load_stage_csv(csv_path: Path) -> Dict[str, Tuple[str, dict]]:
+    out: Dict[str, Tuple[str, dict]] = {}
+    with open(csv_path, newline="", encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            tok = str(r.get("token", ""))
+            if not tok or "extended_pdm_score" in tok:
+                continue
+            if r.get("no_at_fault_collisions_stage_two", "") != "":
+                out[tok] = ("second_stage", r)
+            elif r.get("no_at_fault_collisions_stage_one", "") != "":
+                out[tok] = ("first_stage", r)
+    return out
+
+
+def compute_cross_log_oof_gates(
+    u_plan: np.ndarray,
+    e_offroad: np.ndarray,
+    e_obs: np.ndarray,
+    safe_loss: np.ndarray,
+    log_names: Sequence[str],
+    alphas: Sequence[float],
+    n_folds: int = 5,
+    use_uncertainty_modulation: bool = True,
+) -> Tuple[Dict[float, np.ndarray], Dict[str, Any]]:
+    """Run strict cross-log out-of-fold Split Conformal Risk Control (zero same-log leakage)."""
+    logs_arr = np.asarray(list(log_names), dtype=object)
+    uniq_logs = sorted(set(logs_arr.tolist()))
+    k_folds = min(max(2, int(n_folds)), len(uniq_logs)) if len(uniq_logs) >= 2 else 1
+    log_to_fold = {lg: (i % k_folds) for i, lg in enumerate(uniq_logs)}
+    fold_ids = np.array([log_to_fold[lg] for lg in logs_arr], dtype=np.int64)
+
+    n = len(u_plan)
+    masks_by_alpha: Dict[float, np.ndarray] = {}
+    stats_by_alpha: Dict[str, Any] = {}
+
+    for alpha in alphas:
+        a = float(alpha)
+        gate_mask = np.zeros(n, dtype=bool)
+        fold_logs: List[Dict[str, Any]] = []
+        for f in range(k_folds):
+            val_m = (fold_ids == f) if k_folds >= 2 else np.ones(n, dtype=bool)
+            cal_m = (~val_m) if k_folds >= 2 else np.ones(n, dtype=bool)
+            cal_uniq_logs = len(set(logs_arr[cal_m].tolist()))
+            # Use log-clustered CRC whenever calibration has enough logs for B/(G+1) <= alpha
+            use_log_unit = (1.0 / float(cal_uniq_logs + 1)) <= a + 1e-12
+
+            gate = SplitConformalGate(
+                ConformalGateConfig(alpha=a, use_uncertainty_modulation=use_uncertainty_modulation)
+            )
+            gate.fit_normalizer(u_plan[cal_m], e_offroad[cal_m], e_obs[cal_m])
+            r_cal = gate.compute_risk_scores(u_plan[cal_m], e_offroad[cal_m], e_obs[cal_m])
+            cal_res = gate.calibrate(
+                r_cal,
+                safe_loss[cal_m],
+                alpha=a,
+                log_ids=logs_arr[cal_m] if use_log_unit else None,
+            )
+            r_val = gate.compute_risk_scores(u_plan[val_m], e_offroad[val_m], e_obs[val_m])
+            gate_mask[val_m] = gate.should_intervene(r_val)
+            fold_logs.append(
+                {
+                    "fold": f,
+                    "unit": cal_res.unit,
+                    "n_cal_units": cal_res.n_cal,
+                    "n_cal_logs": cal_uniq_logs,
+                    "lambda_hat": None if np.isinf(cal_res.lambda_hat) else round(float(cal_res.lambda_hat), 4),
+                    "cal_emp_risk": round(float(cal_res.empirical_risk), 4),
+                    "cal_trig_rate": round(float(cal_res.trigger_rate), 4),
+                }
+            )
+        masks_by_alpha[a] = gate_mask
+        stats_by_alpha[f"{a:.2f}"] = {
+            "alpha": a,
+            "n_unique_logs": len(uniq_logs),
+            "n_folds": k_folds,
+            "overall_trigger_rate": round(float(gate_mask.mean()), 4),
+            "folds": fold_logs,
+        }
+    return masks_by_alpha, stats_by_alpha
+
+
+def _alpha_tag(alpha: float) -> str:
+    return f"a{int(round(float(alpha) * 100)):02d}"
+
+
+def _save_poses_pickle(
+    out_path: Path,
+    tokens: Sequence[str],
+    stages: Sequence[str],
+    trajs_np: np.ndarray,
+) -> None:
+    payload: Dict[str, Dict[str, np.ndarray]] = {"first_stage": {}, "second_stage": {}}
+    for i, (tok, st) in enumerate(zip(tokens, stages)):
+        payload[st][str(tok)] = np.asarray(trajs_np[i], dtype=np.float32)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = out_path.with_suffix(".pkl.tmp")
+    with open(tmp_p, "wb") as f:
+        pickle.dump(payload, f, protocol=4)
+    os.replace(tmp_p, out_path)
+
+
+def _save_drivor_ckpt_atomic(ckpt_path: Path, done_map: Dict[str, Dict[str, Any]]) -> None:
+    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = ckpt_path.with_suffix(".pt.tmp")
+    torch.save(done_map, tmp_p)
+    os.replace(tmp_p, ckpt_path)
+
+
+def _summarize_variant(
+    name: str,
+    trajs_np: np.ndarray,
+    base_np: np.ndarray,
+    bevs_t: torch.Tensor,
+    cfg: GeoVerifyConfig,
+    stages_arr: np.ndarray,
+    dac_fail: np.ndarray,
+    nc_fail: np.ndarray,
+    safe_arr: np.ndarray,
+    dev: torch.device,
+) -> Dict[str, Any]:
+    n = len(trajs_np)
+    changed = np.linalg.norm(trajs_np[:, :, :2] - base_np[:, :, :2], axis=-1).mean(axis=-1) > 1e-4
+    mean_disp_changed = (
+        float(np.linalg.norm(trajs_np[changed, :, :2] - base_np[changed, :, :2], axis=-1).mean())
+        if changed.any()
+        else 0.0
+    )
+
+    # Batch compute Semantic-3D energies cleanly
+    e_off_list, e_obs_list = [], []
+    bs = 256
+    with torch.inference_mode():
+        for b0 in range(0, n, bs):
+            tr_b = torch.from_numpy(trajs_np[b0 : b0 + bs]).to(device=dev, dtype=torch.float32)
+            bv_b = bevs_t[b0 : b0 + bs].to(device=dev, dtype=torch.float32) / 255.0
+            sem = compute_semantic_bev_energies(tr_b.unsqueeze(1), bv_b, cfg.bev, dt=0.5)
+            e_off_list.append(sem["e_sem_offroad"][:, 0].cpu().numpy())
+            e_obs_list.append(sem["e_sem_obs"][:, 0].cpu().numpy())
+    fin_off = np.concatenate(e_off_list, axis=0)
+    fin_obs = np.concatenate(e_obs_list, axis=0)
+
+    s1_clean = (stages_arr == "first_stage") & safe_arr
+    s2_all = stages_arr == "second_stage"
+    s2_dac = s2_all & dac_fail
+    s2_nc = s2_all & nc_fail
+    return {
+        "variant": name,
+        "changed_rate_all": float(changed.mean()),
+        "mean_disp_m_when_changed": round(mean_disp_changed, 3),
+        "s1_clean_trig_rate": float(changed[s1_clean].mean()) if s1_clean.any() else 0.0,
+        "safe_false_trig_rate": float(changed[safe_arr].mean()) if safe_arr.any() else 0.0,
+        "s2_dac_trig_rate": float(changed[s2_dac].mean()) if s2_dac.any() else 0.0,
+        "s2_nc_trig_rate": float(changed[s2_nc].mean()) if s2_nc.any() else 0.0,
+        "mean_e_offroad_on_s2_dac_fail": float(fin_off[s2_dac].mean()) if s2_dac.any() else 0.0,
+        "pct_s2_dac_lt_005": float((fin_off[s2_dac] < 0.05).mean()) if s2_dac.any() else 0.0,
+        "mean_e_obs_on_s2_nc_fail": float(fin_obs[s2_nc].mean()) if s2_nc.any() else 0.0,
+        "pct_s2_nc_lt_005": float((fin_obs[s2_nc] < 0.05).mean()) if s2_nc.any() else 0.0,
+    }
+
+
+def format_phase1c_markdown(report: Dict[str, Any]) -> str:
+    lines = [
+        "# Phase 1C Report: Drive-JEPA + DrivoR/TOAD + Conformal-Gated Semantic-3D Recovery",
+        "",
+        f"- **Tokens evaluated:** `{report['n_tokens']}` (`Stage-2={report['n_stage2']}`, `Stage-1={report['n_stage1']}`, `unique_logs={report['n_unique_logs']}`)",
+        f"- **DrivoR enabled:** `{report['drivor_enabled']}` | **Real CAM_B0 coverage:** `{report['real_cam_b0_count']}/{report['n_tokens']}` | **DrivoR avg ms/tok:** `{report.get('drivor_ms_per_token', 'N/A')}`",
+        "",
+        "| Variant | S1-Clean Trig% | Safe False-Trig% | S2-DAC Trig% | Mean Disp (m) | E_offroad (DAC=0) | S2-DAC<0.05% | E_obs (NC<1) | S2-NC<0.05% |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for m in report["variants"].values():
+        lines.append(
+            f"| `{m['variant']}` | "
+            f"{m['s1_clean_trig_rate']*100:.1f}% | "
+            f"{m['safe_false_trig_rate']*100:.1f}% | "
+            f"{m['s2_dac_trig_rate']*100:.1f}% | "
+            f"{m['mean_disp_m_when_changed']:.2f} | "
+            f"{m['mean_e_offroad_on_s2_dac_fail']:.3f} | "
+            f"{m['pct_s2_dac_lt_005']*100:.1f}% | "
+            f"{m['mean_e_obs_on_s2_nc_fail']:.3f} | "
+            f"{m['pct_s2_nc_lt_005']*100:.1f}% |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Phase 1C navhard recovery pipeline with real DrivoR/TOAD & Cross-Log CRC")
+    parser.add_argument("--config", type=str, default="configs/navsim_v2.yaml")
+    parser.add_argument("--manifest", type=str, required=True)
+    parser.add_argument("--proposals-pkl", type=str, required=True)
+    parser.add_argument("--score-csv", type=str, required=True)
+    parser.add_argument("--sem3d-cache", type=str, required=True, help="Single .pt file or sharded dir of Semantic-3D BEVs")
+    parser.add_argument("--dataset-root", type=str, default="/content/navsim_workspace/dataset")
+    parser.add_argument("--scene-pickles-dir", type=str, default=None)
+    parser.add_argument("--toad-root", type=str, default="/content/navsim_workspace/TOAD")
+    parser.add_argument("--ckpt-dir", type=str, default="checkpoints/drivor")
+    parser.add_argument("--output-dir", type=str, default="outputs/phase1c_navhard")
+    parser.add_argument("--alphas", nargs="+", type=float, default=[0.08, 0.12, 0.15])
+    parser.add_argument("--n-folds", type=int, default=5)
+    parser.add_argument("--checkpoint-every", type=int, default=200)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--skip-drivor", action="store_true")
+    parser.add_argument("--save-subset-json", action="store_true")
+    parser.add_argument("--seed", type=int, default=2)
+    parser.add_argument("--device", type=str, default="auto")
+    args = parser.parse_args()
+
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cfg = GeoVerifyConfig.from_yaml(args.config)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else torch.device(args.device)
+    dataset_root = Path(args.dataset_root) if args.dataset_root else None
+
+    print("[phase1c] Loading manifest, proposals, scores CSV, and Semantic-3D BEV cache ...", flush=True)
+    manifest_raw: List[dict] = torch.load(args.manifest, map_location="cpu", weights_only=False)
+    manifest_by_tok = {str(it["token"]): it for it in manifest_raw}
+    props_raw = pickle.loads(Path(args.proposals_pkl).read_bytes())
+    csv_map = _load_stage_csv(Path(args.score_csv))
+    bev_lookup = load_sem3d_cache_lookup(Path(args.sem3d_cache))
+
+    # Align intersecting tokens in deterministic order
+    tokens: List[str] = []
+    stages: List[str] = []
+    log_names: List[str] = []
+    items: List[dict] = []
+    prop_list: List[np.ndarray] = []
+    score_list: List[np.ndarray] = []
+    bev_u8_list: List[torch.Tensor] = []
+    y_dac_fail: List[bool] = []
+    y_nc_fail: List[bool] = []
+    y_safe: List[bool] = []
+
+    for tok in sorted(bev_lookup.keys()):
+        if tok not in manifest_by_tok or tok not in csv_map:
+            continue
+        st, row = csv_map[tok]
+        p_entry = props_raw.get(st, {}).get(tok)
+        if p_entry is None:
+            continue
+        it = manifest_by_tok[tok]
+        tokens.append(tok)
+        stages.append(st)
+        log_names.append(extract_log_name_from_item(it))
+        items.append(it)
+        prop_list.append(np.asarray(p_entry["proposals"], dtype=np.float32))
+        score_list.append(np.asarray(p_entry["pdm_score"], dtype=np.float32))
+        bev_u8_list.append(bev_lookup[tok])
+        if st == "second_stage":
+            nc_ok = float(row["no_at_fault_collisions_stage_two"]) >= 1.0 - 1e-6
+            dac_ok = float(row["drivable_area_compliance_stage_two"]) >= 1.0 - 1e-6
+        else:
+            nc_ok = float(row["no_at_fault_collisions_stage_one"]) >= 1.0 - 1e-6
+            dac_ok = float(row["drivable_area_compliance_stage_one"]) >= 1.0 - 1e-6
+        y_dac_fail.append(not dac_ok)
+        y_nc_fail.append(not nc_ok)
+        y_safe.append(nc_ok and dac_ok)
+
+    n = len(tokens)
+    if n == 0:
+        raise RuntimeError("No overlapping tokens across manifest, proposals, CSV, and Semantic-3D cache.")
+
+    proposals_np = np.stack(prop_list, axis=0)  # (N, 32, 8, 3)
+    pscores_np = np.stack(score_list, axis=0)  # (N, 32)
+    bevs_u8_t = torch.stack(bev_u8_list, dim=0)  # (N, 5, Nx, Ny) on CPU
+    base_idx = pscores_np.argmax(axis=-1)
+    base_np = proposals_np[np.arange(n), base_idx].copy()  # (N, 8, 3)
+
+    stages_arr = np.asarray(stages, dtype=object)
+    dac_fail = np.asarray(y_dac_fail, dtype=bool)
+    nc_fail = np.asarray(y_nc_fail, dtype=bool)
+    safe_arr = np.asarray(y_safe, dtype=bool)
+
+    # Compute base Semantic-3D energies in chunks
+    e_off_parts, e_obs_parts = [], []
+    with torch.inference_mode():
+        for b0 in range(0, n, 256):
+            anc_b = torch.from_numpy(base_np[b0 : b0 + 256]).to(device=dev, dtype=torch.float32)
+            bv_b = bevs_u8_t[b0 : b0 + 256].to(device=dev, dtype=torch.float32) / 255.0
+            sem = compute_semantic_bev_energies(anc_b.unsqueeze(1), bv_b, cfg.bev, dt=0.5)
+            e_off_parts.append(sem["e_sem_offroad"][:, 0].cpu().numpy())
+            e_obs_parts.append(sem["e_sem_obs"][:, 0].cpu().numpy())
+    e_off_np = np.concatenate(e_off_parts, axis=0).astype(np.float64)
+    e_obs_np = np.concatenate(e_obs_parts, axis=0).astype(np.float64)
+    u_plan_np = (1.0 - pscores_np[np.arange(n), base_idx]).astype(np.float64)
+
+    alphas = sorted(set(float(a) for a in args.alphas))
+    masks_by_alpha, oof_crc_stats = compute_cross_log_oof_gates(
+        u_plan=u_plan_np,
+        e_offroad=e_off_np,
+        e_obs=e_obs_np,
+        safe_loss=safe_arr.astype(np.float64),
+        log_names=log_names,
+        alphas=alphas,
+        n_folds=args.n_folds,
+        use_uncertainty_modulation=True,
+    )
+    union_gate_mask = np.zeros(n, dtype=bool)
+    for m in masks_by_alpha.values():
+        union_gate_mask |= m
+
+    print(
+        f"[phase1c] Ready: n={n} (S2={(stages_arr=='second_stage').sum()}, S1={(stages_arr=='first_stage').sum()}, "
+        f"logs={len(set(log_names))}) | union_triggered={int(union_gate_mask.sum())}/{n}",
+        flush=True,
+    )
+
+    variant_trajs: Dict[str, np.ndarray] = {"drivejepa_base": base_np}
+
+    # 1. Lightweight Semantic-3D-Only Trust-Modulated CEM (no DrivoR needed)
+    poly_cem = TrustModulatedCEMRecovery(RecoveryCEMConfig())
+    poly_cand = base_np.copy()
+    trig_indices = np.nonzero(union_gate_mask)[0]
+    if trig_indices.size > 0:
+        with torch.inference_mode():
+            for b0 in range(0, trig_indices.size, 128):
+                idxs = trig_indices[b0 : b0 + 128]
+                p_b = torch.from_numpy(proposals_np[idxs]).to(device=dev, dtype=torch.float32)
+                s_b = torch.from_numpy(pscores_np[idxs]).to(device=dev, dtype=torch.float32)
+                bv_b = bevs_u8_t[idxs].to(device=dev, dtype=torch.float32) / 255.0
+                u_b = torch.from_numpy(u_plan_np[idxs]).to(device=dev, dtype=torch.float32)
+                res_p = poly_cem.optimize(
+                    proposals=p_b,
+                    proposal_scores=s_b,
+                    sem_bev=bv_b,
+                    bev_cfg=cfg.bev,
+                    u_plan=u_b,
+                    gate_mask=torch.ones(len(idxs), device=dev, dtype=torch.bool),
+                    ablation_mode="ours",
+                    seed=args.seed,
+                )
+                poly_cand[idxs] = res_p["trajectory"].detach().cpu().numpy().astype(np.float32)
+    for a in alphas:
+        gm = masks_by_alpha[a]
+        tr_a = np.where(gm[:, None, None], poly_cand, base_np)
+        variant_trajs[f"ours_sem3d_only_{_alpha_tag(a)}"] = tr_a
+
+    # 2. Real DrivoR + TOAD kinematic-bicycle CEM variants (TOAD, Uncond Sem3D+DrivoR, Ours+DrivoR)
+    drivor_enabled = not args.skip_drivor
+    real_cam_b0_count = 0
+    drivor_ms_per_token: Optional[float] = None
+
+    if drivor_enabled:
+        cam_b0_map: Dict[str, str] = {}
+        b0_cache_json = out_dir / "stage2_cam_b0_map.json"
+        if args.scene_pickles_dir:
+            blobs_dir = (dataset_root / "navhard_two_stage" / "sensor_blobs") if dataset_root else None
+            cam_b0_map = build_stage2_cam_b0_map(Path(args.scene_pickles_dir), blobs_dir, cache_json=b0_cache_json)
+        elif b0_cache_json.is_file():
+            cam_b0_map = json.loads(b0_cache_json.read_text(encoding="utf-8"))
+
+        drivor_model, dcs, cem_utils, drivor_cfg = load_portable_drivor(
+            toad_root=Path(args.toad_root),
+            ckpt_dir=Path(args.ckpt_dir),
+            device=str(dev),
+        )
+        img_size = (int(drivor_cfg["image_size"][0]), int(drivor_cfg["image_size"][1]))
+        dr_cfg = DrivoRCEMConfig()
+
+        ckpt_p = out_dir / "phase1c_drivor_ckpt.pt"
+        done_map: Dict[str, Dict[str, Any]] = {}
+        if args.resume and ckpt_p.is_file():
+            done_map = torch.load(ckpt_p, map_location="cpu", weights_only=False)
+            print(f"[phase1c] Resumed {len(done_map)}/{n} DrivoR tokens from {ckpt_p}", flush=True)
+
+        t_dr_start = time.perf_counter()
+        n_computed_now = 0
+        for i in tqdm(range(n), desc="Phase 1C DrivoR/TOAD + Ours"):
+            tok = tokens[i]
+            if tok in done_map:
+                if done_map[tok].get("used_real_cam_b0", False):
+                    real_cam_b0_count += 1
+                continue
+
+            features, used_b0 = build_drivor_features_from_manifest_item(
+                item=items[i],
+                dataset_root=dataset_root,
+                cam_b0_map=cam_b0_map,
+                image_size=img_size,
+                device=dev,
+                dt=dr_cfg.dt,
+            )
+            if used_b0:
+                real_cam_b0_count += 1
+
+            p_t = torch.from_numpy(proposals_np[i : i + 1]).to(device=dev, dtype=torch.float32)
+            b_t = torch.from_numpy(base_np[i : i + 1]).to(device=dev, dtype=torch.float32)
+            bv_t = bevs_u8_t[i : i + 1].to(device=dev, dtype=torch.float32) / 255.0
+            u_t = torch.tensor([u_plan_np[i]], device=dev, dtype=torch.float32)
+
+            with torch.inference_mode():
+                base_score_fn = dcs.make_score_fn(drivor_model, features)
+                res_dr = run_drivor_cem_variants(
+                    base_score_fn=base_score_fn,
+                    cem_utils=cem_utils,
+                    ego_status=features["drivor_ego_status"],
+                    proposals=p_t,
+                    best_traj=b_t,
+                    sem_bev=bv_t,
+                    bev_cfg=cfg.bev,
+                    u_plan=u_t,
+                    cfg=dr_cfg,
+                    run_toad=True,
+                    run_uncond_sem3d=True,
+                    run_ours=bool(union_gate_mask[i]),
+                    seed=args.seed,
+                )
+
+            rec: Dict[str, Any] = {
+                "used_real_cam_b0": bool(used_b0),
+                "toad_drivor": res_dr["toad_drivor"]["trajectory"][0].detach().cpu().numpy().astype(np.float32),
+                "uncond_sem3d_drivor": res_dr["uncond_sem3d_drivor"]["trajectory"][0].detach().cpu().numpy().astype(np.float32),
+                "ours_drivor": (
+                    res_dr["ours_drivor"]["trajectory"][0].detach().cpu().numpy().astype(np.float32)
+                    if "ours_drivor" in res_dr
+                    else base_np[i].copy()
+                ),
+            }
+            done_map[tok] = rec
+            n_computed_now += 1
+            if n_computed_now % max(1, int(args.checkpoint_every)) == 0:
+                _save_drivor_ckpt_atomic(ckpt_p, done_map)
+
+        if n_computed_now > 0:
+            _save_drivor_ckpt_atomic(ckpt_p, done_map)
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+            drivor_ms_per_token = round(((time.perf_counter() - t_dr_start) * 1000.0) / n_computed_now, 2)
+
+        toad_arr = np.stack([done_map[t]["toad_drivor"] for t in tokens], axis=0)
+        uncond_arr = np.stack([done_map[t]["uncond_sem3d_drivor"] for t in tokens], axis=0)
+        ours_cand_arr = np.stack([done_map[t]["ours_drivor"] for t in tokens], axis=0)
+
+        variant_trajs["toad_drivor"] = toad_arr
+        variant_trajs["uncond_sem3d_drivor"] = uncond_arr
+        for a in alphas:
+            gm = masks_by_alpha[a]
+            variant_trajs[f"ours_drivor_{_alpha_tag(a)}"] = np.where(gm[:, None, None], ours_cand_arr, base_np)
+
+    # Save official NAVSIM poses_*.pkl files + optional JSON for rapid subset Mac scoring
+    variant_metrics: Dict[str, Any] = {}
+    for vname, vtraj in variant_trajs.items():
+        _save_poses_pickle(out_dir / f"poses_{vname}.pkl", tokens, stages, vtraj)
+        variant_metrics[vname] = _summarize_variant(
+            vname, vtraj, base_np, bevs_u8_t, cfg, stages_arr, dac_fail, nc_fail, safe_arr, dev
+        )
+
+    if args.save_subset_json or n < 5912:
+        subset_payload = {
+            "tokens": tokens,
+            "stages": stages,
+            "log_names": log_names,
+            "variants": {k: v.tolist() for k, v in variant_trajs.items()},
+        }
+        tmp_j = out_dir / "subset_trajs.json.tmp"
+        tmp_j.write_text(json.dumps(subset_payload), encoding="utf-8")
+        os.replace(tmp_j, out_dir / "subset_trajs.json")
+
+    report = {
+        "n_tokens": n,
+        "n_stage2": int((stages_arr == "second_stage").sum()),
+        "n_stage1": int((stages_arr == "first_stage").sum()),
+        "n_unique_logs": len(set(log_names)),
+        "drivor_enabled": drivor_enabled,
+        "real_cam_b0_count": real_cam_b0_count,
+        "drivor_ms_per_token": drivor_ms_per_token,
+        "cross_log_oof_crc": oof_crc_stats,
+        "variants": variant_metrics,
+    }
+    (out_dir / "phase1c_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    md = format_phase1c_markdown(report)
+    (out_dir / "phase1c_report.md").write_text(md, encoding="utf-8")
+    print(md, flush=True)
+
+
+if __name__ == "__main__":
+    main()
