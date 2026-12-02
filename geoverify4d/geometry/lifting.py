@@ -8,6 +8,14 @@ import numpy as np
 import torch
 
 from geoverify4d.config import BEVConfig
+from geoverify4d.encoders.backbones import (
+    SEM_DRIVABLE_ROAD,
+    SEM_DYNAMIC_AGENT,
+    SEM_IGNORE,
+    SEM_LANE_MARKING,
+    SEM_OFFROAD_CURB,
+    SEM_STATIC_OBSTACLE,
+)
 
 
 def calibrate_depth_from_ground_plane(
@@ -16,12 +24,13 @@ def calibrate_depth_from_ground_plane(
     T_cam_to_ego: np.ndarray,
     min_scale: float = 0.6,
     max_scale: float = 1.5,
+    road_mask: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, float]:
     """Calibrate monocular metric depth scale using camera mounting height above the z=0 road plane.
 
-    Samples rays in the lower-center road trapezoid (v in [0.65H, 0.92H], u in [0.25W, 0.75W]),
-    intersects downward-pointing rays with the ego ground plane z=0 to obtain d_geom = -t_z / r_ego_z,
-    and rescales raw depth by the robust median ratio d_geom / depth_raw.
+    Samples rays in the lower-center road trapezoid (v in [0.70H, 0.90H], u in [0.30W, 0.70W]),
+    optionally restricted to road_mask pixels, intersects downward-pointing rays with z=0 to obtain
+    d_geom = -t_z / r_ego_z, and rescales raw depth by the robust median ratio d_geom / depth_raw.
     """
     H, W = depth_map.shape
     v0, v1 = int(0.70 * H), int(0.90 * H)
@@ -45,9 +54,18 @@ def calibrate_depth_from_ground_plane(
     rays_ego = rays_cam @ R.T
     r_z = rays_ego[:, 2]
 
-    d_raw = depth_map[v_flat.astype(np.int64), u_flat.astype(np.int64)].astype(np.float32)
+    ui = u_flat.astype(np.int64)
+    vi = v_flat.astype(np.int64)
+    d_raw = depth_map[vi, ui].astype(np.float32)
 
     valid = (r_z < -0.06) & (d_raw > 0.5) & np.isfinite(d_raw)
+    if road_mask is not None:
+        road_valid = valid & road_mask[vi, ui].astype(bool)
+        if np.any(road_valid):
+            d_geom_test = -t_z / r_z[road_valid]
+            if np.sum((d_geom_test >= 3.0) & (d_geom_test <= 25.0)) >= 16:
+                valid = road_valid
+
     if not np.any(valid):
         return depth_map.astype(np.float32, copy=True), 1.0
 
@@ -167,6 +185,115 @@ def splat_points_to_height_stratified_bev(
     soft_bev[0] = 1.0 - np.exp(-counts[0] / 4.5)
     soft_bev[1] = 1.0 - np.exp(-counts[1] / 2.5)
     return soft_bev.astype(np.float32), counts
+
+
+def splat_semantic_multiview_to_bev(
+    depth_maps: Sequence[np.ndarray],
+    sem_group_maps: Sequence[np.ndarray],
+    Ks: Sequence[np.ndarray],
+    T_cam_to_egos: Sequence[np.ndarray],
+    bev_cfg: BEVConfig,
+    stride: int = 2,
+    calibrate_ground: bool = True,
+) -> Tuple[np.ndarray, list[float]]:
+    """Back-project multi-view depth + semantic group maps into a 5-channel ego BEV grid.
+
+    Channels: [P_road, P_offroad, P_lane, P_obs, P_vis] in [0, 1].
+    """
+    nx, ny = bev_cfg.nx, bev_cfg.ny
+    scales: list[float] = []
+    if len(depth_maps) == 0:
+        return np.zeros((5, nx, ny), dtype=np.float32), scales
+
+    shared_scale: Optional[float] = None
+    if calibrate_ground and len(depth_maps) >= 2:
+        center_idx = len(depth_maps) // 2
+        c_sem = sem_group_maps[center_idx]
+        c_road = (c_sem == SEM_DRIVABLE_ROAD) | (c_sem == SEM_LANE_MARKING)
+        _, shared_scale = calibrate_depth_from_ground_plane(
+            depth_maps[center_idx],
+            Ks[center_idx],
+            T_cam_to_egos[center_idx],
+            min_scale=0.65,
+            max_scale=1.35,
+            road_mask=c_road,
+        )
+
+    counts = np.zeros((4, nx, ny), dtype=np.float32)  # [c_road, c_offroad, c_lane, c_obs]
+    for depth_raw, sem_map, K, T_c2e in zip(depth_maps, sem_group_maps, Ks, T_cam_to_egos):
+        if calibrate_ground:
+            if shared_scale is not None:
+                sc = shared_scale
+                depth = (depth_raw * sc).astype(np.float32)
+            else:
+                r_mask = (sem_map == SEM_DRIVABLE_ROAD) | (sem_map == SEM_LANE_MARKING)
+                depth, sc = calibrate_depth_from_ground_plane(
+                    depth_raw, K, T_c2e, min_scale=0.65, max_scale=1.35, road_mask=r_mask
+                )
+        else:
+            depth = depth_raw.astype(np.float32, copy=False)
+            sc = 1.0
+        scales.append(sc)
+
+        H, W = depth.shape
+        vs = np.arange(0, H, stride, dtype=np.float32)
+        us = np.arange(0, W, stride, dtype=np.float32)
+        uu, vv = np.meshgrid(us, vs)
+        d_sub = depth[::stride, ::stride]
+        s_sub = sem_map[::stride, ::stride]
+
+        mask = (d_sub >= bev_cfg.min_depth) & (d_sub <= bev_cfg.max_depth) & np.isfinite(d_sub)
+        if not np.any(mask):
+            continue
+
+        z = d_sub[mask]
+        sem = s_sub[mask]
+        fx, fy = float(K[0, 0]), float(K[1, 1])
+        cx, cy = float(K[0, 2]), float(K[1, 2])
+        x = (uu[mask] - cx) * z / max(fx, 1e-6)
+        y = (vv[mask] - cy) * z / max(fy, 1e-6)
+
+        pts_cam = np.stack([x, y, z], axis=1)
+        R = T_c2e[:3, :3].astype(np.float32)
+        t = T_c2e[:3, 3].astype(np.float32)
+        pts_ego = pts_cam @ R.T + t[None, :]
+
+        ix = np.floor((pts_ego[:, 0] - bev_cfg.x_min) / bev_cfg.resolution).astype(np.int64)
+        iy = np.floor((pts_ego[:, 1] - bev_cfg.y_min) / bev_cfg.resolution).astype(np.int64)
+        in_bounds = (ix >= 0) & (ix < nx) & (iy >= 0) & (iy < ny)
+        if not np.any(in_bounds):
+            continue
+
+        ix = ix[in_bounds]
+        iy = iy[in_bounds]
+        pz = pts_ego[in_bounds, 2]
+        psem = sem[in_bounds]
+
+        flat_road = (pz >= bev_cfg.ground_z_min) & (pz <= bev_cfg.ground_z_max + 0.25)
+        road_m = ((psem == SEM_DRIVABLE_ROAD) | (psem == SEM_LANE_MARKING)) & flat_road
+        offroad_m = (psem == SEM_OFFROAD_CURB) & (pz >= bev_cfg.ground_z_min) & (pz <= bev_cfg.obs_z_max)
+        lane_m = (psem == SEM_LANE_MARKING) & flat_road
+        obs_m = (
+            (psem == SEM_DYNAMIC_AGENT)
+            | (psem == SEM_STATIC_OBSTACLE)
+            | ((pz >= bev_cfg.obs_z_min) & (pz <= bev_cfg.obs_z_max) & (psem != SEM_IGNORE))
+        )
+
+        for ch_idx, m in enumerate((road_m, offroad_m, lane_m, obs_m)):
+            if np.any(m):
+                np.add.at(counts[ch_idx], (ix[m], iy[m]), 1.0)
+
+    c_road, c_offroad, c_lane, c_obs = counts[0], counts[1], counts[2], counts[3]
+    c_surf = c_road + c_offroad
+    vis_surf = 1.0 - np.exp(-c_surf / 2.5)
+
+    sem_bev = np.zeros((5, nx, ny), dtype=np.float32)
+    sem_bev[0] = vis_surf * (c_road / np.maximum(c_surf, 1e-4))
+    sem_bev[1] = vis_surf * (c_offroad / np.maximum(c_surf, 1e-4))
+    sem_bev[2] = 1.0 - np.exp(-c_lane / 1.5)
+    sem_bev[3] = 1.0 - np.exp(-c_obs / 3.5)
+    sem_bev[4] = vis_surf
+    return sem_bev.astype(np.float32), scales
 
 
 def compute_multiview_visibility_mask(

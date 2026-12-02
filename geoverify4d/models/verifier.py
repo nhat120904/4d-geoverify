@@ -125,6 +125,80 @@ class GeoEnergyVerifier4D(nn.Module):
         }
 
 
+def compute_semantic_bev_energies(
+    trajectories: torch.Tensor,
+    sem_bev: torch.Tensor,
+    bev_cfg: BEVConfig,
+    dt: float = 0.5,
+) -> Dict[str, torch.Tensor]:
+    """Compute TTC-weighted semantic-3D trajectory energies over [P_road, P_offroad, P_lane, P_obs, P_vis].
+
+    Args:
+        trajectories: (B, M, H, 3)
+        sem_bev:      (B, 5, Nx, Ny) or (B, H, 5, Nx, Ny)
+    Returns:
+        Dict with keys 'e_sem_offroad', 'e_sem_road_deficit', 'e_sem_lane', 'e_sem_obs' of shape (B, M).
+    """
+    B, M, H, _ = trajectories.shape
+    if sem_bev.ndim == 4:
+        sem_seq = sem_bev.unsqueeze(1).expand(B, H, 5, bev_cfg.nx, bev_cfg.ny)
+    elif sem_bev.ndim == 5:
+        sem_seq = sem_bev
+    else:
+        raise ValueError(f"Expected 4D or 5D sem_bev, got shape {tuple(sem_bev.shape)}")
+
+    pts = ego_footprint_sample_points(
+        trajectories,
+        ego_length=bev_cfg.ego_length,
+        ego_width=bev_cfg.ego_width,
+        safety_margin=bev_cfg.safety_margin,
+        center_offset_x=bev_cfg.ego_center_offset_x,
+    )  # (B, M, H, P, 2)
+    P = pts.shape[-2]
+
+    norm_x = 2.0 * (pts[..., 0] - bev_cfg.x_min) / (bev_cfg.x_max - bev_cfg.x_min) - 1.0
+    norm_y = 2.0 * (pts[..., 1] - bev_cfg.y_min) / (bev_cfg.y_max - bev_cfg.y_min) - 1.0
+    in_bounds = (norm_x >= -1.0) & (norm_x <= 1.0) & (norm_y >= -1.0) & (norm_y <= 1.0)
+
+    grid_flat = torch.stack([norm_y, norm_x], dim=-1).permute(0, 2, 1, 3, 4).reshape(B * H, M, P, 2)
+    sem_maps = sem_seq.reshape(B * H, 5, bev_cfg.nx, bev_cfg.ny)
+    sampled = F.grid_sample(sem_maps, grid_flat, mode="bilinear", padding_mode="zeros", align_corners=False)
+    sampled = sampled.view(B, H, 5, M, P).permute(0, 3, 1, 4, 2)  # (B, M, H, P, 5)
+
+    p_road = sampled[..., 0]
+    p_offroad = sampled[..., 1]
+    p_lane = sampled[..., 2]
+    p_obs = sampled[..., 3]
+    p_vis = sampled[..., 4]
+
+    fwd_mask = (in_bounds & (pts[..., 0] >= 1.5) & (pts[..., 0] <= 32.0)).to(trajectories.dtype)
+    in_mask = in_bounds.to(trajectories.dtype)
+
+    taus = torch.arange(1, H + 1, device=trajectories.device, dtype=trajectories.dtype) * dt
+    w_ttc = (1.0 / (taus + 0.5)).view(1, 1, H)
+
+    off_masked = p_offroad * fwd_mask
+    step_off = 0.7 * off_masked.amax(dim=-1) + 0.3 * off_masked.mean(dim=-1)
+    e_sem_offroad = (step_off * w_ttc).sum(dim=-1)
+
+    deficit = p_vis * F.relu(0.5 - p_road) * fwd_mask
+    e_sem_road_deficit = (deficit.mean(dim=-1) * w_ttc).sum(dim=-1)
+
+    lane_masked = p_lane * fwd_mask
+    e_sem_lane = (lane_masked.mean(dim=-1) * w_ttc).sum(dim=-1)
+
+    excess_obs = (F.relu(p_obs - 0.35) / 0.65) * in_mask
+    step_obs = 0.7 * excess_obs.amax(dim=-1) + 0.3 * excess_obs.mean(dim=-1)
+    e_sem_obs = (step_obs * w_ttc).sum(dim=-1)
+
+    return {
+        "e_sem_offroad": e_sem_offroad,
+        "e_sem_road_deficit": e_sem_road_deficit,
+        "e_sem_lane": e_sem_lane,
+        "e_sem_obs": e_sem_obs,
+    }
+
+
 def select_safety_gated_trajectory(
     v_out: Dict[str, torch.Tensor],
     trigger_obs_thresh: float = 0.20,
