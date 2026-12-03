@@ -181,6 +181,103 @@ def test_run_drivor_cem_variants_recovers_against_corrupted_ood_drivor():
     assert (e_ours_b4["e_sem_offroad"][:, 0] < 0.05).all().item() is True
 
 
+def test_v3_factorized_trust_comfort_non_regression_and_progress_guard():
+    bev_cfg = BEVConfig()
+    sem_bev = _make_flat_road_and_sidewalk_bev(bev_cfg)
+    H = 8
+    xs = torch.linspace(4.0, 22.0, H)
+    props = torch.zeros(1, 8, H, 3)
+    for m in range(8):
+        props[0, m, :, 0] = xs
+        props[0, m, :, 1] = torch.linspace(0.5, 4.6 + 0.03 * m, H)
+        props[0, m, :, 2] = 0.18
+    best_traj = props[:, 0].clone()
+    ego_st = build_drivor_ego_status_from_kin(np.tile(np.array([5.5, 0.0, 0.0, 0.0, 0.0], np.float32), (4, 1)), 0)
+
+    def mock_past_boundary(ego_hist, dt, ax_idx=5, heading_idx=2):
+        return ego_hist[:, -1, ax_idx], torch.zeros(ego_hist.shape[0])
+
+    # 1. Comfort non-regression: candidate with lower offroad energy but higher comfort cost must be REJECTED
+    def mock_comfort_penalize_moved(trajs, init_speed, past_a, past_omega, dt):
+        disp = (trajs[..., -1, 1] - best_traj[0, -1, 1]).abs()
+        return torch.where(disp > 0.1, torch.full_like(disp, 1.5), torch.zeros_like(disp))
+
+    def mock_cem_pick_road(score_fn, proposals, init_speed, past_a, past_omega, init_traj, **kwargs):
+        cand = init_traj.clone()
+        cand[..., 1] = 0.0  # Safe on road, but triggers mock_comfort_penalize_moved = 1.5 > anchor (0.0)
+        sc = score_fn(cand.unsqueeze(1)).squeeze(1)
+        return cand, sc, torch.tensor([1.5])
+
+    mock_cem_hc = SimpleNamespace(
+        past_boundary_from_history=mock_past_boundary,
+        comfort_cost_from_traj=mock_comfort_penalize_moved,
+        cem_optimize=mock_cem_pick_road,
+    )
+    res_hc = run_drivor_cem_variants(
+        base_score_fn=lambda tr: torch.zeros(tr.shape[:2]),
+        cem_utils=mock_cem_hc,
+        ego_status=ego_st,
+        proposals=props,
+        best_traj=best_traj,
+        sem_bev=sem_bev,
+        bev_cfg=bev_cfg,
+        u_plan=torch.tensor([0.8]),
+        cfg=DrivoRCEMConfig(),
+        run_toad=False,
+        run_uncond_sem3d=False,
+        run_ours=True,
+        split_score_fn=lambda tr: (torch.zeros(tr.shape[:2]), torch.zeros(tr.shape[:2])),
+        precomputed_toad_traj=best_traj,
+    )
+    # Candidate violated HC (> anchor_comfort + tol) -> rejected, anchor preserved bit-exact!
+    assert res_hc["ours_drivor"]["use_cem"][0].item() is False
+    assert torch.equal(res_hc["ours_drivor"]["trajectory"], best_traj)
+
+    # 2. Progress guard + factorized trust: on pure off-road (no obstacle), steering on-road at full speed
+    #    must strictly outscore braking-short to x=2m!
+    def mock_comfort_zero(trajs, init_speed, past_a, past_omega, dt):
+        return torch.zeros(trajs.shape[:2])
+
+    def mock_cem_two_choices(score_fn, proposals, init_speed, past_a, past_omega, init_traj, **kwargs):
+        # Choice 0: brake short to x=2m (cheating offroad by stopping); Choice 1: steer onto road y=0 at full x=22m
+        brake = init_traj.clone()
+        brake[..., 0] = torch.linspace(0.5, 2.0, H)
+        brake[..., 1] = 0.0
+        steer = init_traj.clone()
+        steer[..., 1] = 0.0
+        cands = torch.stack([brake, steer], dim=1)  # (1, 2, H, 3)
+        scores = score_fn(cands)
+        bi = scores.argmax(dim=-1)
+        return cands[0, bi[0]].unsqueeze(0), scores[0, bi[0]].unsqueeze(0), torch.zeros(1)
+
+    mock_cem_prog = SimpleNamespace(
+        past_boundary_from_history=mock_past_boundary,
+        comfort_cost_from_traj=mock_comfort_zero,
+        cem_optimize=mock_cem_two_choices,
+    )
+    res_prog = run_drivor_cem_variants(
+        base_score_fn=lambda tr: torch.zeros(tr.shape[:2]),
+        cem_utils=mock_cem_prog,
+        ego_status=ego_st,
+        proposals=props,
+        best_traj=best_traj,
+        sem_bev=sem_bev,
+        bev_cfg=bev_cfg,
+        u_plan=torch.tensor([0.8]),
+        cfg=DrivoRCEMConfig(),
+        run_toad=False,
+        run_uncond_sem3d=False,
+        run_ours=True,
+        # Factorized split: safety_2d fooled, kin_prog rewards full forward progress
+        split_score_fn=lambda tr: (torch.zeros(tr.shape[:2]), 0.1 * tr[..., -1, 0]),
+        precomputed_toad_traj=best_traj,
+    )
+    # Must pick Choice 1 (steer on road at full speed x=22m), NOT brake-short x=2m!
+    assert res_prog["ours_drivor"]["use_cem"][0].item() is True
+    assert res_prog["ours_drivor"]["trajectory"][0, -1, 0].item() > 18.0
+    assert abs(res_prog["ours_drivor"]["trajectory"][0, -1, 1].item()) < 0.5
+
+
 def test_cross_log_oof_gates_and_sharded_sem3d_cache(tmp_path: Path):
     rng = np.random.default_rng(7)
     n_logs = 30

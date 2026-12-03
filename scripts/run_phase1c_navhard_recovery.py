@@ -28,6 +28,7 @@ from geoverify4d.models.drivor_bridge import (
     build_stage2_cam_b0_map,
     extract_log_name_from_item,
     load_portable_drivor,
+    make_factorized_drivor_score_fns,
     run_drivor_cem_variants,
 )
 from geoverify4d.models.recovery_cem import RecoveryCEMConfig, TrustModulatedCEMRecovery
@@ -246,6 +247,12 @@ def main() -> None:
     parser.add_argument("--n-folds", type=int, default=5)
     parser.add_argument("--drivor-batch-size", type=int, default=4, help="GPU batch size for DrivoR + CEM (auto 1 on CPU)")
     parser.add_argument("--checkpoint-every", type=int, default=160)
+    parser.add_argument(
+        "--reuse-toad-ckpt",
+        type=str,
+        default=None,
+        help="Reuse precomputed toad_drivor from phase1c_drivor_ckpt_v2.pt and run v3 factorized recovery ONLY on CRC-triggered tokens (~6x faster)",
+    )
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--skip-drivor", action="store_true")
     parser.add_argument("--no-bf16", action="store_true")
@@ -397,17 +404,8 @@ def main() -> None:
         )
         img_size = (int(drivor_cfg["image_size"][0]), int(drivor_cfg["image_size"][1]))
         dr_cfg = DrivoRCEMConfig(use_bf16=not args.no_bf16)
-
-        ckpt_p = out_dir / "phase1c_drivor_ckpt_v2.pt"
-        done_map: Dict[str, Dict[str, Any]] = {}
-        if args.resume and ckpt_p.is_file():
-            loaded_ckpt = torch.load(ckpt_p, map_location="cpu", weights_only=False)
-            if isinstance(loaded_ckpt, dict) and int(loaded_ckpt.get("schema_version", -1)) == DRIVOR_CKPT_SCHEMA_VERSION:
-                done_map = dict(loaded_ckpt.get("records", {}))
-                print(f"[phase1c] Resumed {len(done_map)}/{n} DrivoR v2 tokens from {ckpt_p}", flush=True)
-
-        pending_indices = [i for i in range(n) if tokens[i] not in done_map]
-        real_cam_b0_count = sum(1 for t in tokens if t in done_map and done_map[t].get("used_real_cam_b0", False))
+        use_amp = (dev.type == "cuda") and dr_cfg.use_bf16 and torch.cuda.is_bf16_supported()
+        dr_bs = max(1, int(args.drivor_batch_size)) if dev.type == "cuda" else 1
 
         def _load_one_cpu(idx: int) -> Tuple[int, torch.Tensor, torch.Tensor, bool]:
             feat, used_b0 = build_drivor_features_from_manifest_item(
@@ -420,119 +418,260 @@ def main() -> None:
             )
             return idx, feat["drivor_image"], feat["drivor_ego_status"], used_b0
 
-        use_amp = (dev.type == "cuda") and dr_cfg.use_bf16 and torch.cuda.is_bf16_supported()
-        dr_bs = max(1, int(args.drivor_batch_size)) if dev.type == "cuda" else 1
-        batches = [pending_indices[k : k + dr_bs] for k in range(0, len(pending_indices), dr_bs)]
-        print(
-            f"[phase1c] Running DrivoR/TOAD + Ours on {len(pending_indices)} pending tokens "
-            f"(batch_size={dr_bs}, bf16={use_amp}, bounded 1-batch prefetch)",
-            flush=True,
-        )
+        if args.reuse_toad_ckpt and Path(args.reuse_toad_ckpt).is_file():
+            # Fast v3 triggered-only mode: reuse TOAD trajectories, compute Cross-Log OOF CRC masks,
+            # and run factorized comfort-feasible progress-preserving recovery ONLY on union-triggered tokens!
+            v2_raw = torch.load(args.reuse_toad_ckpt, map_location="cpu", weights_only=False)
+            v2_recs = v2_raw.get("records", v2_raw)
+            missing_v2 = [t for t in tokens if t not in v2_recs]
+            if missing_v2:
+                raise RuntimeError(f"--reuse-toad-ckpt missing {len(missing_v2)} tokens (e.g. {missing_v2[0]})")
 
-        t_dr_start = time.perf_counter()
-        n_computed_now = 0
-        next_ckpt_at = max(1, int(args.checkpoint_every))
+            toad_arr = np.stack([v2_recs[t]["toad_drivor"] for t in tokens], axis=0).astype(np.float32)
+            uncond_arr = np.stack([v2_recs[t]["uncond_sem3d_drivor"] for t in tokens], axis=0).astype(np.float32)
+            real_cam_b0_count = sum(1 for t in tokens if v2_recs[t].get("used_real_cam_b0", False))
 
-        if batches:
-            # Strictly bounded 1-batch-ahead prefetch (<= dr_bs items in flight -> <300 MB peak RAM, zero OOM risk)
-            with ThreadPoolExecutor(max_workers=min(4, dr_bs)) as io_pool:
-                pbar = tqdm(total=len(pending_indices), desc="Phase 1C DrivoR/TOAD + Ours")
-                next_futs = [io_pool.submit(_load_one_cpu, idx) for idx in batches[0]]
-                for b_pos in range(len(batches)):
-                    loaded = [f.result() for f in next_futs]
-                    if b_pos + 1 < len(batches):
-                        next_futs = [io_pool.submit(_load_one_cpu, idx) for idx in batches[b_pos + 1]]
+            e_off_toad, e_obs_toad = _compute_batch_sem_energies(toad_arr, bevs_u8_t, cfg, dev)
+            toad_masks_by_alpha, toad_crc_stats = compute_cross_log_oof_gates(
+                u_plan=u_plan_np,
+                e_offroad=e_off_toad,
+                e_obs=e_obs_toad,
+                safe_loss=safe_arr.astype(np.float64),
+                log_names=log_names,
+                alphas=alphas,
+                n_folds=args.n_folds,
+                use_uncertainty_modulation=True,
+            )
+            union_toad_gate = np.zeros(n, dtype=bool)
+            for m in toad_masks_by_alpha.values():
+                union_toad_gate |= m
+            trig_target_indices = np.nonzero(union_toad_gate)[0].tolist()
 
-                    b_idxs = [x[0] for x in loaded]
-                    img_cpu = torch.cat([x[1] for x in loaded], dim=0)
-                    ego_cpu = torch.cat([x[2] for x in loaded], dim=0)
-                    b0_flags = [x[3] for x in loaded]
-                    del loaded
+            v3_ckpt_p = out_dir / "phase1c_ours_v3_ckpt.pt"
+            v3_done: Dict[str, np.ndarray] = {}
+            if args.resume and v3_ckpt_p.is_file():
+                loaded_v3 = torch.load(v3_ckpt_p, map_location="cpu", weights_only=False)
+                if isinstance(loaded_v3, dict) and int(loaded_v3.get("schema_version", -1)) == 3:
+                    v3_done = dict(loaded_v3.get("records", {}))
+                    print(f"[phase1c-v3] Resumed {len(v3_done)}/{len(trig_target_indices)} triggered tokens from {v3_ckpt_p}", flush=True)
 
-                    features = {
-                        "drivor_image": img_cpu.to(device=dev, non_blocking=True),
-                        "drivor_ego_status": ego_cpu.to(device=dev, non_blocking=True),
-                    }
-                    del img_cpu, ego_cpu
+            pending_indices = [i for i in trig_target_indices if tokens[i] not in v3_done]
+            batches = [pending_indices[k : k + dr_bs] for k in range(0, len(pending_indices), dr_bs)]
+            print(
+                f"[phase1c-v3] Reused {n} TOAD trajectories -> running factorized HC+EP-safe recovery ONLY on "
+                f"{len(pending_indices)}/{len(trig_target_indices)} CRC-triggered tokens (bs={dr_bs}, bf16={use_amp})",
+                flush=True,
+            )
 
-                    p_t = torch.from_numpy(proposals_np[b_idxs]).to(device=dev, dtype=torch.float32)
-                    b_t = torch.from_numpy(base_np[b_idxs]).to(device=dev, dtype=torch.float32)
-                    bv_t = bevs_u8_t[b_idxs].to(device=dev, dtype=torch.float32) / 255.0
-                    u_t = torch.from_numpy(u_plan_np[b_idxs]).to(device=dev, dtype=torch.float32)
+            t_dr_start = time.perf_counter()
+            n_computed_now = 0
+            next_ckpt_at = max(1, int(args.checkpoint_every))
+            if batches:
+                with ThreadPoolExecutor(max_workers=min(4, dr_bs)) as io_pool:
+                    pbar = tqdm(total=len(pending_indices), desc="Phase 1C v3 Triggered-Only Recovery")
+                    next_futs = [io_pool.submit(_load_one_cpu, idx) for idx in batches[0]]
+                    for b_pos in range(len(batches)):
+                        loaded = [f.result() for f in next_futs]
+                        if b_pos + 1 < len(batches):
+                            next_futs = [io_pool.submit(_load_one_cpu, idx) for idx in batches[b_pos + 1]]
 
-                    amp_ctx = torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16) if use_amp else nullcontext()
-                    with torch.inference_mode(), amp_ctx:
-                        base_score_fn = dcs.make_score_fn(drivor_model, features)
-                        res_dr = run_drivor_cem_variants(
-                            base_score_fn=base_score_fn,
-                            cem_utils=cem_utils,
-                            ego_status=features["drivor_ego_status"],
-                            proposals=p_t,
-                            best_traj=b_t,
-                            sem_bev=bv_t,
-                            bev_cfg=cfg.bev,
-                            u_plan=u_t,
-                            cfg=dr_cfg,
-                            run_toad=True,
-                            run_uncond_sem3d=True,
-                            run_ours=True,
-                            seed=args.seed,
-                        )
+                        b_idxs = [x[0] for x in loaded]
+                        img_cpu = torch.cat([x[1] for x in loaded], dim=0)
+                        ego_cpu = torch.cat([x[2] for x in loaded], dim=0)
+                        del loaded
 
-                    toad_b = res_dr["toad_drivor"]["trajectory"].float().cpu().numpy().astype(np.float32)
-                    uncond_b = res_dr["uncond_sem3d_drivor"]["trajectory"].float().cpu().numpy().astype(np.float32)
-                    ours_b = res_dr["ours_drivor"]["trajectory"].float().cpu().numpy().astype(np.float32)
-                    del features, p_t, b_t, bv_t, u_t, base_score_fn, res_dr
-
-                    for j, idx in enumerate(b_idxs):
-                        tok = tokens[idx]
-                        if b0_flags[j]:
-                            real_cam_b0_count += 1
-                        done_map[tok] = {
-                            "used_real_cam_b0": bool(b0_flags[j]),
-                            "toad_drivor": toad_b[j],
-                            "uncond_sem3d_drivor": uncond_b[j],
-                            "ours_drivor": ours_b[j],
+                        features = {
+                            "drivor_image": img_cpu.to(device=dev, non_blocking=True),
+                            "drivor_ego_status": ego_cpu.to(device=dev, non_blocking=True),
                         }
-                    n_computed_now += len(b_idxs)
-                    pbar.update(len(b_idxs))
-                    if n_computed_now >= next_ckpt_at:
-                        _save_drivor_ckpt_atomic(ckpt_p, done_map)
-                        next_ckpt_at = n_computed_now + max(1, int(args.checkpoint_every))
-                pbar.close()
+                        del img_cpu, ego_cpu
 
-        if n_computed_now > 0:
-            _save_drivor_ckpt_atomic(ckpt_p, done_map)
-            if dev.type == "cuda":
-                torch.cuda.synchronize(dev)
-            drivor_ms_per_token = round(((time.perf_counter() - t_dr_start) * 1000.0) / n_computed_now, 2)
+                        p_t = torch.from_numpy(proposals_np[b_idxs]).to(device=dev, dtype=torch.float32)
+                        b_t = torch.from_numpy(base_np[b_idxs]).to(device=dev, dtype=torch.float32)
+                        toad_t = torch.from_numpy(toad_arr[b_idxs]).to(device=dev, dtype=torch.float32)
+                        bv_t = bevs_u8_t[b_idxs].to(device=dev, dtype=torch.float32) / 255.0
+                        u_t = torch.from_numpy(u_plan_np[b_idxs]).to(device=dev, dtype=torch.float32)
 
-        toad_arr = np.stack([done_map[t]["toad_drivor"] for t in tokens], axis=0)
-        uncond_arr = np.stack([done_map[t]["uncond_sem3d_drivor"] for t in tokens], axis=0)
-        ours_cand_arr = np.stack([done_map[t]["ours_drivor"] for t in tokens], axis=0)
+                        amp_ctx = torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16) if use_amp else nullcontext()
+                        with torch.inference_mode(), amp_ctx:
+                            full_fn, split_fn = make_factorized_drivor_score_fns(drivor_model, features)
+                            res_dr = run_drivor_cem_variants(
+                                base_score_fn=full_fn,
+                                cem_utils=cem_utils,
+                                ego_status=features["drivor_ego_status"],
+                                proposals=p_t,
+                                best_traj=b_t,
+                                sem_bev=bv_t,
+                                bev_cfg=cfg.bev,
+                                u_plan=u_t,
+                                cfg=dr_cfg,
+                                run_toad=False,
+                                run_uncond_sem3d=False,
+                                run_ours=True,
+                                split_score_fn=split_fn,
+                                precomputed_toad_traj=toad_t,
+                                seed=args.seed,
+                            )
 
-        variant_trajs["toad_drivor"] = toad_arr
-        variant_ref["toad_drivor"] = base_np
-        variant_trajs["uncond_sem3d_drivor"] = uncond_arr
-        variant_ref["uncond_sem3d_drivor"] = toad_arr
+                        ours_b = res_dr["ours_drivor"]["trajectory"].float().cpu().numpy().astype(np.float32)
+                        del features, p_t, b_t, toad_t, bv_t, u_t, full_fn, split_fn, res_dr
 
-        # Primary method: evaluate Semantic-3D on TOAD's own trajectory and apply strict 5-fold cross-log OOF CRC
-        e_off_toad, e_obs_toad = _compute_batch_sem_energies(toad_arr, bevs_u8_t, cfg, dev)
-        toad_masks_by_alpha, toad_crc_stats = compute_cross_log_oof_gates(
-            u_plan=u_plan_np,
-            e_offroad=e_off_toad,
-            e_obs=e_obs_toad,
-            safe_loss=safe_arr.astype(np.float64),
-            log_names=log_names,
-            alphas=alphas,
-            n_folds=args.n_folds,
-            use_uncertainty_modulation=True,
-        )
-        for a in alphas:
-            gm_toad = toad_masks_by_alpha[a]
-            vn_primary = f"ours_toad_crc_{_alpha_tag(a)}"
-            variant_trajs[vn_primary] = np.where(gm_toad[:, None, None], ours_cand_arr, toad_arr)
-            variant_ref[vn_primary] = toad_arr
+                        for j, idx in enumerate(b_idxs):
+                            v3_done[tokens[idx]] = ours_b[j]
+                        n_computed_now += len(b_idxs)
+                        pbar.update(len(b_idxs))
+                        if n_computed_now >= next_ckpt_at:
+                            tmp_v3 = v3_ckpt_p.with_suffix(".pt.tmp")
+                            torch.save({"schema_version": 3, "records": v3_done}, tmp_v3)
+                            os.replace(tmp_v3, v3_ckpt_p)
+                            next_ckpt_at = n_computed_now + max(1, int(args.checkpoint_every))
+                    pbar.close()
+
+            if n_computed_now > 0:
+                tmp_v3 = v3_ckpt_p.with_suffix(".pt.tmp")
+                torch.save({"schema_version": 3, "records": v3_done}, tmp_v3)
+                os.replace(tmp_v3, v3_ckpt_p)
+                if dev.type == "cuda":
+                    torch.cuda.synchronize(dev)
+                drivor_ms_per_token = round(((time.perf_counter() - t_dr_start) * 1000.0) / n_computed_now, 2)
+
+            ours_v3_arr = toad_arr.copy()
+            for i in trig_target_indices:
+                ours_v3_arr[i] = v3_done[tokens[i]]
+
+            variant_trajs["toad_drivor"] = toad_arr
+            variant_ref["toad_drivor"] = base_np
+            variant_trajs["uncond_sem3d_drivor"] = uncond_arr
+            variant_ref["uncond_sem3d_drivor"] = toad_arr
+            for a in alphas:
+                gm_toad = toad_masks_by_alpha[a]
+                vn_v3 = f"ours_toad_v3_crc_{_alpha_tag(a)}"
+                variant_trajs[vn_v3] = np.where(gm_toad[:, None, None], ours_v3_arr, toad_arr)
+                variant_ref[vn_v3] = toad_arr
+        else:
+            ckpt_p = out_dir / "phase1c_drivor_ckpt_v2.pt"
+            done_map: Dict[str, Dict[str, Any]] = {}
+            if args.resume and ckpt_p.is_file():
+                loaded_ckpt = torch.load(ckpt_p, map_location="cpu", weights_only=False)
+                if isinstance(loaded_ckpt, dict) and int(loaded_ckpt.get("schema_version", -1)) == DRIVOR_CKPT_SCHEMA_VERSION:
+                    done_map = dict(loaded_ckpt.get("records", {}))
+                    print(f"[phase1c] Resumed {len(done_map)}/{n} DrivoR v2 tokens from {ckpt_p}", flush=True)
+
+            pending_indices = [i for i in range(n) if tokens[i] not in done_map]
+            real_cam_b0_count = sum(1 for t in tokens if t in done_map and done_map[t].get("used_real_cam_b0", False))
+
+            batches = [pending_indices[k : k + dr_bs] for k in range(0, len(pending_indices), dr_bs)]
+            print(
+                f"[phase1c] Running DrivoR/TOAD + Ours (v3 factorized) on {len(pending_indices)} pending tokens "
+                f"(batch_size={dr_bs}, bf16={use_amp}, bounded 1-batch prefetch)",
+                flush=True,
+            )
+
+            t_dr_start = time.perf_counter()
+            n_computed_now = 0
+            next_ckpt_at = max(1, int(args.checkpoint_every))
+
+            if batches:
+                # Strictly bounded 1-batch-ahead prefetch (<= dr_bs items in flight -> <300 MB peak RAM, zero OOM risk)
+                with ThreadPoolExecutor(max_workers=min(4, dr_bs)) as io_pool:
+                    pbar = tqdm(total=len(pending_indices), desc="Phase 1C DrivoR/TOAD + Ours")
+                    next_futs = [io_pool.submit(_load_one_cpu, idx) for idx in batches[0]]
+                    for b_pos in range(len(batches)):
+                        loaded = [f.result() for f in next_futs]
+                        if b_pos + 1 < len(batches):
+                            next_futs = [io_pool.submit(_load_one_cpu, idx) for idx in batches[b_pos + 1]]
+
+                        b_idxs = [x[0] for x in loaded]
+                        img_cpu = torch.cat([x[1] for x in loaded], dim=0)
+                        ego_cpu = torch.cat([x[2] for x in loaded], dim=0)
+                        b0_flags = [x[3] for x in loaded]
+                        del loaded
+
+                        features = {
+                            "drivor_image": img_cpu.to(device=dev, non_blocking=True),
+                            "drivor_ego_status": ego_cpu.to(device=dev, non_blocking=True),
+                        }
+                        del img_cpu, ego_cpu
+
+                        p_t = torch.from_numpy(proposals_np[b_idxs]).to(device=dev, dtype=torch.float32)
+                        b_t = torch.from_numpy(base_np[b_idxs]).to(device=dev, dtype=torch.float32)
+                        bv_t = bevs_u8_t[b_idxs].to(device=dev, dtype=torch.float32) / 255.0
+                        u_t = torch.from_numpy(u_plan_np[b_idxs]).to(device=dev, dtype=torch.float32)
+
+                        amp_ctx = torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16) if use_amp else nullcontext()
+                        with torch.inference_mode(), amp_ctx:
+                            full_fn, split_fn = make_factorized_drivor_score_fns(drivor_model, features)
+                            res_dr = run_drivor_cem_variants(
+                                base_score_fn=full_fn,
+                                cem_utils=cem_utils,
+                                ego_status=features["drivor_ego_status"],
+                                proposals=p_t,
+                                best_traj=b_t,
+                                sem_bev=bv_t,
+                                bev_cfg=cfg.bev,
+                                u_plan=u_t,
+                                cfg=dr_cfg,
+                                run_toad=True,
+                                run_uncond_sem3d=True,
+                                run_ours=True,
+                                split_score_fn=split_fn,
+                                seed=args.seed,
+                            )
+
+                        toad_b = res_dr["toad_drivor"]["trajectory"].float().cpu().numpy().astype(np.float32)
+                        uncond_b = res_dr["uncond_sem3d_drivor"]["trajectory"].float().cpu().numpy().astype(np.float32)
+                        ours_b = res_dr["ours_drivor"]["trajectory"].float().cpu().numpy().astype(np.float32)
+                        del features, p_t, b_t, bv_t, u_t, full_fn, split_fn, res_dr
+
+                        for j, idx in enumerate(b_idxs):
+                            tok = tokens[idx]
+                            if b0_flags[j]:
+                                real_cam_b0_count += 1
+                            done_map[tok] = {
+                                "used_real_cam_b0": bool(b0_flags[j]),
+                                "toad_drivor": toad_b[j],
+                                "uncond_sem3d_drivor": uncond_b[j],
+                                "ours_drivor": ours_b[j],
+                            }
+                        n_computed_now += len(b_idxs)
+                        pbar.update(len(b_idxs))
+                        if n_computed_now >= next_ckpt_at:
+                            _save_drivor_ckpt_atomic(ckpt_p, done_map)
+                            next_ckpt_at = n_computed_now + max(1, int(args.checkpoint_every))
+                    pbar.close()
+
+            if n_computed_now > 0:
+                _save_drivor_ckpt_atomic(ckpt_p, done_map)
+                if dev.type == "cuda":
+                    torch.cuda.synchronize(dev)
+                drivor_ms_per_token = round(((time.perf_counter() - t_dr_start) * 1000.0) / n_computed_now, 2)
+
+            toad_arr = np.stack([done_map[t]["toad_drivor"] for t in tokens], axis=0)
+            uncond_arr = np.stack([done_map[t]["uncond_sem3d_drivor"] for t in tokens], axis=0)
+            ours_cand_arr = np.stack([done_map[t]["ours_drivor"] for t in tokens], axis=0)
+
+            variant_trajs["toad_drivor"] = toad_arr
+            variant_ref["toad_drivor"] = base_np
+            variant_trajs["uncond_sem3d_drivor"] = uncond_arr
+            variant_ref["uncond_sem3d_drivor"] = toad_arr
+
+            # Primary method: evaluate Semantic-3D on TOAD's own trajectory and apply strict 5-fold cross-log OOF CRC
+            e_off_toad, e_obs_toad = _compute_batch_sem_energies(toad_arr, bevs_u8_t, cfg, dev)
+            toad_masks_by_alpha, toad_crc_stats = compute_cross_log_oof_gates(
+                u_plan=u_plan_np,
+                e_offroad=e_off_toad,
+                e_obs=e_obs_toad,
+                safe_loss=safe_arr.astype(np.float64),
+                log_names=log_names,
+                alphas=alphas,
+                n_folds=args.n_folds,
+                use_uncertainty_modulation=True,
+            )
+            for a in alphas:
+                gm_toad = toad_masks_by_alpha[a]
+                vn_primary = f"ours_toad_v3_crc_{_alpha_tag(a)}"
+                variant_trajs[vn_primary] = np.where(gm_toad[:, None, None], ours_cand_arr, toad_arr)
+                variant_ref[vn_primary] = toad_arr
 
     variant_metrics: Dict[str, Any] = {}
     for vname, vtraj in variant_trajs.items():
@@ -564,9 +703,10 @@ def main() -> None:
         "cross_log_oof_crc_toad": toad_crc_stats,
         "variants": variant_metrics,
     }
-    (out_dir / "phase1c_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    rep_stem = "phase1c_v3_report" if args.reuse_toad_ckpt else "phase1c_report"
+    (out_dir / f"{rep_stem}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     md = format_phase1c_markdown(report)
-    (out_dir / "phase1c_report.md").write_text(md, encoding="utf-8")
+    (out_dir / f"{rep_stem}.md").write_text(md, encoding="utf-8")
     print(md, flush=True)
 
 

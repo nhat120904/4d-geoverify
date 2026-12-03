@@ -44,6 +44,15 @@ class DrivoRCEMConfig:
     w_road_deficit: float = 0.25
     w_obs: float = 6.0
     w_lane: float = 0.10
+
+    # Comfort-feasible & progress-preserving recovery controls (v3 fixes for HC & EP regressions)
+    ours_comfort_weight: float = 0.50
+    comfort_non_regression_tol: float = 1e-3
+    min_phys_improvement: float = 0.05
+    w_prog_no_obs: float = 8.0
+    w_prog_with_obs: float = 1.5
+    obs_braking_thresh: float = 0.15
+
     phys_non_regression_tol: float = 0.05
     vote: bool = True
     use_bf16: bool = True
@@ -337,6 +346,75 @@ def compute_sem3d_physical_cost(
     return cost.to(dtype=trajs.dtype)
 
 
+def make_factorized_drivor_score_fns(
+    drivor_model: torch.nn.Module,
+    features: Dict[str, torch.Tensor],
+) -> Tuple[
+    Callable[[torch.Tensor], torch.Tensor],
+    Callable[[torch.Tensor], Tuple[torch.Tensor, torch.Tensor]],
+]:
+    """Encode DrivoR scene features ONCE and return `(full_score_fn, split_score_fn)`.
+
+    `split_score_fn(traj)` returns `(s_safety_2d, s_kin_prog)` in a single transformer pass,
+    separating appearance-vulnerable 2D safety heads (`noc`, `dac`) from direction/progress/comfort
+    heads (`ddc`, `ttc`, `ep`, `comfort`) so OOD trust modulation never attenuates DrivoR's
+    ego-progress (`ep=15`) or comfort (`comfort=2`) rewards.
+    """
+    drivor = drivor_model
+    drivor.eval()
+    device = next(drivor.parameters()).device
+    dtype = next(drivor.parameters()).dtype
+
+    ego_status_raw = features["drivor_ego_status"].to(device=device, dtype=dtype)
+    ego_in = ego_status_raw.flatten(-2) if drivor._config.full_history_status else ego_status_raw[:, -1]
+    ego_token = drivor.hist_encoding(ego_in)[:, None]
+    B = ego_in.shape[0]
+
+    scene_chunks = []
+    if drivor.num_cams > 0:
+        img = features["drivor_image"].to(device=device, dtype=dtype)
+        scene_tokens = drivor.scene_embeds.repeat(B, 1, 1, 1)
+        scene_chunks.append(drivor.image_backbone(img, scene_tokens))
+    if drivor.num_lidar > 0:
+        lidar = features["drivor_lidar"].to(device=device, dtype=dtype)
+        scene_tokens = drivor.lidar_scene_embeds.repeat(B, 1, 1, 1)
+        scene_chunks.append(drivor.lidar_backbone(lidar, scene_tokens))
+    scene_features = torch.cat(scene_chunks, dim=1)
+    drivor_poses = int(drivor.poses_num)
+    dcfg = drivor._config
+
+    def split_score_fn(traj: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        traj_d = traj.to(device=device, dtype=dtype)
+        if traj_d.shape[-2] != drivor_poses:
+            traj_d = traj_d[..., :drivor_poses, :]
+        bs_t, n_t = traj_d.shape[:2]
+        embedded = drivor.pos_embed(traj_d.reshape(bs_t, n_t, -1))
+        tr_out = drivor.scorer_attention(embedded, scene_features) + ego_token
+        pred_logit, _, _, _, _, _, _ = drivor.scorer(traj_d, tr_out)
+
+        s_safety_2d = (
+            dcfg.noc * pred_logit["no_at_fault_collisions"].sigmoid().clamp(min=1e-6).log()
+            + dcfg.dac * pred_logit["drivable_area_compliance"].sigmoid().clamp(min=1e-6).log()
+        )
+        s_kin_prog = (
+            dcfg.ddc * pred_logit["driving_direction_compliance"].sigmoid().clamp(min=1e-6).log()
+            + (
+                dcfg.ttc * pred_logit["time_to_collision_within_bound"].sigmoid()
+                + dcfg.ep * pred_logit["ego_progress"].sigmoid()
+                + dcfg.comfort * pred_logit["comfort"].sigmoid()
+            )
+            .clamp(min=1e-6)
+            .log()
+        )
+        return s_safety_2d, s_kin_prog
+
+    def full_score_fn(traj: torch.Tensor) -> torch.Tensor:
+        s_safe, s_kp = split_score_fn(traj)
+        return s_safe + s_kp
+
+    return full_score_fn, split_score_fn
+
+
 def _run_single_cem_with_vote(
     cem_utils: Any,
     score_fn: Callable[[torch.Tensor], torch.Tensor],
@@ -347,6 +425,9 @@ def _run_single_cem_with_vote(
     past_omega: torch.Tensor,
     cfg: DrivoRCEMConfig,
     phys_cost_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
+    comfort_weight_override: Optional[float] = None,
+    enforce_comfort_non_regression: bool = False,
+    min_phys_improvement: float = 0.0,
     seed: int = 2,
 ) -> Dict[str, Any]:
     """Run TOAD's exact kinematic-bicycle cem_optimize + symmetric anchor voting."""
@@ -354,6 +435,7 @@ def _run_single_cem_with_vote(
     if proposals.is_cuda:
         torch.cuda.manual_seed_all(int(seed))
 
+    cw = float(cfg.comfort_weight if comfort_weight_override is None else comfort_weight_override)
     cem_traj, cem_score, cem_comfort = cem_utils.cem_optimize(
         score_fn=score_fn,
         proposals=proposals,
@@ -365,7 +447,7 @@ def _run_single_cem_with_vote(
         num_iterations=cfg.num_iterations,
         num_samples=cfg.num_samples,
         num_elites=cfg.num_elites,
-        comfort_weight=cfg.comfort_weight,
+        comfort_weight=cw,
         anchor_weight=cfg.anchor_weight,
     )
 
@@ -373,14 +455,19 @@ def _run_single_cem_with_vote(
     anchor_comfort = cem_utils.comfort_cost_from_traj(
         best_traj.unsqueeze(1), init_speed, past_a, past_omega, cfg.dt
     ).squeeze(1)
-    anchor_full = anchor_raw - cfg.comfort_weight * anchor_comfort
+    anchor_full = anchor_raw - cw * anchor_comfort
 
     if cfg.vote:
         use_cem = cem_score > anchor_full
+        if enforce_comfort_non_regression:
+            use_cem = use_cem & (cem_comfort <= anchor_comfort + float(cfg.comfort_non_regression_tol))
         if phys_cost_fn is not None:
             cand_phys = phys_cost_fn(cem_traj.unsqueeze(1)).squeeze(1)
             anch_phys = phys_cost_fn(best_traj.unsqueeze(1)).squeeze(1)
-            use_cem = use_cem & (cand_phys <= anch_phys + float(cfg.phys_non_regression_tol))
+            if min_phys_improvement > 0.0:
+                use_cem = use_cem & (cand_phys <= anch_phys - float(min_phys_improvement))
+            else:
+                use_cem = use_cem & (cand_phys <= anch_phys + float(cfg.phys_non_regression_tol))
     else:
         use_cem = torch.ones_like(cem_score, dtype=torch.bool)
 
@@ -392,6 +479,7 @@ def _run_single_cem_with_vote(
         "cem_score": cem_score,
         "anchor_score": anchor_full,
         "cem_comfort": cem_comfort,
+        "anchor_comfort": anchor_comfort,
     }
 
 
@@ -409,9 +497,11 @@ def run_drivor_cem_variants(
     run_toad: bool = True,
     run_uncond_sem3d: bool = True,
     run_ours: bool = True,
+    split_score_fn: Optional[Callable[[torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]] = None,
+    precomputed_toad_traj: Optional[torch.Tensor] = None,
     seed: int = 2,
 ) -> Dict[str, Dict[str, Any]]:
-    """Run TOAD, Unconditional Sem3D+DrivoR, and Trust-Modulated Sem3D+DrivoR sharing one encoded DrivoR scene."""
+    """Run TOAD, Unconditional Sem3D+DrivoR, and Factorized Comfort-Feasible Sem3D+DrivoR sharing one encoded DrivoR scene."""
     cfg = cfg or DrivoRCEMConfig()
     init_speed = ego_status[:, -1, 3]
     past_a, past_omega = cem_utils.past_boundary_from_history(ego_status, cfg.dt, ax_idx=5, heading_idx=2)
@@ -457,18 +547,39 @@ def run_drivor_cem_variants(
 
     if run_ours:
         tw = trust_w.view(-1, 1)
-        # Pick the physically safer anchor between TOAD and base proposal: if TOAD moved toward safety,
-        # refine from TOAD; if TOAD was misled further into a Semantic-3D hazard, anchor on base.
-        if "toad_drivor" in out:
-            toad_tr = out["toad_drivor"]["trajectory"]
+        toad_tr = (
+            out["toad_drivor"]["trajectory"]
+            if "toad_drivor" in out
+            else precomputed_toad_traj
+        )
+        # Pick the physically safer anchor between TOAD and base proposal.
+        if toad_tr is not None:
             p_toad = phys_fn(toad_tr.unsqueeze(1)).squeeze(1)
             p_base = phys_fn(best_traj.unsqueeze(1)).squeeze(1)
             ours_anchor = torch.where((p_toad <= p_base)[:, None, None], toad_tr, best_traj)
         else:
             ours_anchor = best_traj
 
+        # Progress-preservation context: forbid braking-cheat on pure off-road (e_obs <= thresh),
+        # while permitting genuine emergency braking when a 3D obstacle is ahead.
+        anch_sem = compute_semantic_bev_energies(ours_anchor.unsqueeze(1).float(), sem_bev.float(), bev_cfg, dt=cfg.dt)
+        e_obs_anch = anch_sem["e_sem_obs"][:, 0]
+        anch_dist = torch.norm(ours_anchor[:, -1, :2].float(), dim=-1, keepdim=True).clamp(min=1.0)
+        no_obs_mask = (e_obs_anch <= float(cfg.obs_braking_thresh)).to(dtype=torch.float32).unsqueeze(1)
+        prog_w = (float(cfg.w_prog_no_obs) * no_obs_mask + float(cfg.w_prog_with_obs) * (1.0 - no_obs_mask))
+
         def ours_score_fn(tr: torch.Tensor) -> torch.Tensor:
-            return tw * base_score_fn(tr) - phys_fn(tr)
+            if split_score_fn is not None:
+                # Factorized trust (1 scorer pass): attenuate ONLY appearance-sensitive 2D safety heads (noc, dac);
+                # preserve DrivoR direction, TTC, ego-progress (ep=15), and comfort heads at weight 1.0!
+                s_safe, s_kp = split_score_fn(tr)
+                drivor_term = tw * s_safe + s_kp
+            else:
+                drivor_term = tw * base_score_fn(tr)
+            cand_dist = torch.norm(tr[..., -1, :2].float(), dim=-1)
+            prog_shortfall = torch.relu(1.0 - cand_dist / anch_dist)
+            c_prog = (prog_w * (prog_shortfall ** 2)).to(dtype=tr.dtype)
+            return drivor_term - phys_fn(tr) - c_prog
 
         res_ours = _run_single_cem_with_vote(
             cem_utils=cem_utils,
@@ -480,6 +591,9 @@ def run_drivor_cem_variants(
             past_omega=past_omega,
             cfg=cfg,
             phys_cost_fn=phys_fn,
+            comfort_weight_override=cfg.ours_comfort_weight,
+            enforce_comfort_non_regression=True,
+            min_phys_improvement=cfg.min_phys_improvement,
             seed=seed,
         )
         res_ours["trust_weight"] = trust_w
